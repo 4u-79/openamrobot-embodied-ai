@@ -128,14 +128,22 @@ def bound_snapshot(dataset_path, input_manifest_path, policy_path):
             assert_unchanged(snapshot, manifest, policy_copy)
             if file_sha256(input_manifest_path) != manifest_digest:
                 raise ValueError("Input manifest changed during snapshot creation")
-            yield snapshot, policy_copy, manifest_copy
-            if any(
-                file_sha256(path) != manifest_digest
-                for path in (input_manifest_path, manifest_copy)
-            ):
-                raise ValueError("Input manifest changed during execution")
-            assert_unchanged(root, manifest, policy_path)
-            assert_unchanged(snapshot, manifest, policy_copy)
+            try:
+                yield snapshot, policy_copy, manifest_copy
+                if any(
+                    file_sha256(path) != manifest_digest
+                    for path in (input_manifest_path, manifest_copy)
+                ):
+                    raise ValueError("Input manifest changed during execution")
+                assert_unchanged(root, manifest, policy_path)
+                assert_unchanged(snapshot, manifest, policy_copy)
+            finally:
+                try:
+                    from .dataset import release_capture_cache
+
+                    release_capture_cache()
+                except Exception:
+                    pass
     except TrainingBlockedError:
         raise
     except (OSError, ValueError, yaml.YAMLError) as error:
