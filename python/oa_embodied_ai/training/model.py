@@ -268,6 +268,94 @@ class TransformerDecoder(nn.Module):
         return pred_actions
 
 
+class ActionHead(nn.Module):
+    """Abstract base interface for modular ACT action decoders."""
+
+    def forward_train(
+        self,
+        obs_memory: torch.Tensor,
+        state_cond: torch.Tensor,
+        actions_norm: torch.Tensor,
+        action_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        raise NotImplementedError
+
+    def decode_prior(self, obs_memory: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError
+
+
+class CVAETransformerActionHead(ActionHead):
+    """Default CVAE encoder + Transformer decoder action head."""
+
+    def __init__(self, config: ACTConfig, state_input_dim: int) -> None:
+        super().__init__()
+        self.latent_dim = config.latent_dim
+        self.latent_proj = nn.Linear(config.latent_dim, config.d_model)
+        self.cvae_encoder = CVAEEncoder(
+            state_dim=state_input_dim,
+            action_dim=config.action_dim,
+            d_model=config.d_model,
+            latent_dim=config.latent_dim,
+            n_heads=config.n_heads,
+            enc_layers=config.enc_layers,
+            dim_feedforward=config.dim_feedforward,
+            dropout=config.dropout,
+        )
+        self.decoder = TransformerDecoder(
+            action_dim=config.action_dim,
+            chunk_size=config.chunk_size,
+            d_model=config.d_model,
+            n_heads=config.n_heads,
+            dec_layers=config.dec_layers,
+            dim_feedforward=config.dim_feedforward,
+            dropout=config.dropout,
+        )
+
+    def reparameterize(self, mu: torch.Tensor, log_var: torch.Tensor) -> torch.Tensor:
+        """Sample latent z using reparameterization trick."""
+        log_var = torch.clamp(log_var, -20.0, 20.0)
+        std = torch.exp(0.5 * log_var)
+        eps = torch.randn_like(std)
+        return mu + eps * std
+
+    def forward_train(
+        self,
+        obs_memory: torch.Tensor,
+        state_cond: torch.Tensor,
+        actions_norm: torch.Tensor,
+        action_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        if action_mask is not None:
+            actions_norm = actions_norm * action_mask.unsqueeze(-1).to(actions_norm.dtype)
+        mu, log_var = self.cvae_encoder(state_cond, actions_norm, action_mask)
+        z = self.reparameterize(mu, log_var)
+        z_token = self.latent_proj(z).unsqueeze(1)
+        memory = torch.cat([z_token, obs_memory], dim=1)
+        return self.decoder(memory), mu, log_var
+
+    def decode_prior(self, obs_memory: torch.Tensor) -> torch.Tensor:
+        batch_size = obs_memory.shape[0]
+        z = torch.zeros(
+            (batch_size, self.latent_dim),
+            device=obs_memory.device,
+            dtype=obs_memory.dtype,
+        )
+        z_token = self.latent_proj(z).unsqueeze(1)
+        memory = torch.cat([z_token, obs_memory], dim=1)
+        return self.decoder(memory)
+
+
+def build_action_head(config: ACTConfig, state_input_dim: int) -> ActionHead:
+    """Factory creating the configured modular action decoder head."""
+    if config.action_head == "cvae_transformer":
+        return CVAETransformerActionHead(config, state_input_dim)
+    if config.action_head == "flow_matching":
+        raise NotImplementedError(
+            "flow_matching action head is reserved for post-RC.2; use action_head='cvae_transformer'"
+        )
+    raise ValueError(f"Unknown action_head: {config.action_head}")
+
+
 class ACTPolicy(nn.Module):
     """Custom visual ACT-like policy; upstream LeRobot compatibility unverified."""
 
@@ -297,32 +385,9 @@ class ACTPolicy(nn.Module):
             torch.randn(1, self.num_cameras, config.d_model)
         )
 
-        # Proprioceptive state & latent projections for memory
+        # Proprioceptive state projection & modular action head
         self.state_proj = nn.Linear(self.state_input_dim, config.d_model)
-        self.latent_proj = nn.Linear(config.latent_dim, config.d_model)
-
-        # CVAE Encoder
-        self.cvae_encoder = CVAEEncoder(
-            state_dim=self.state_input_dim,
-            action_dim=config.action_dim,
-            d_model=config.d_model,
-            latent_dim=config.latent_dim,
-            n_heads=config.n_heads,
-            enc_layers=config.enc_layers,
-            dim_feedforward=config.dim_feedforward,
-            dropout=config.dropout,
-        )
-
-        # Transformer Decoder
-        self.decoder = TransformerDecoder(
-            action_dim=config.action_dim,
-            chunk_size=config.chunk_size,
-            d_model=config.d_model,
-            n_heads=config.n_heads,
-            dec_layers=config.dec_layers,
-            dim_feedforward=config.dim_feedforward,
-            dropout=config.dropout,
-        )
+        self.action_head = build_action_head(config, self.state_input_dim)
 
         # Registered per-channel normalization buffers (identity until stats are set)
         self.register_buffer("state_mean", torch.zeros(config.state_dim, dtype=torch.float32))
@@ -330,6 +395,27 @@ class ACTPolicy(nn.Module):
         self.register_buffer("action_mean", torch.zeros(config.action_dim, dtype=torch.float32))
         self.register_buffer("action_std", torch.ones(config.action_dim, dtype=torch.float32))
         self.register_buffer("has_norm_stats", torch.tensor(False, dtype=torch.bool))
+
+    @property
+    def cvae_encoder(self) -> CVAEEncoder:
+        return self.action_head.cvae_encoder
+
+    @property
+    def decoder(self) -> TransformerDecoder:
+        return self.action_head.decoder
+
+    @property
+    def latent_proj(self) -> nn.Linear:
+        return self.action_head.latent_proj
+
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        """Load state dict, transparently remapping pre-v0.4 flat action-head keys."""
+        remapped = dict(state_dict)
+        for prefix in ("cvae_encoder.", "decoder.", "latent_proj."):
+            for key in list(remapped.keys()):
+                if key.startswith(prefix):
+                    remapped[f"action_head.{key}"] = remapped.pop(key)
+        return super().load_state_dict(remapped, strict=strict, assign=assign)
 
     def set_normalization_stats(
         self,
@@ -435,9 +521,76 @@ class ACTPolicy(nn.Module):
             targets = raw_actions
         return self.normalize_actions(targets)
 
+    def encode_visual(self, images: torch.Tensor) -> torch.Tensor:
+        """Validate and encode multi-camera images into visual patch tokens."""
+        if images is None or images.ndim != 5 or images.shape[1:3] != (self.num_cameras, 3):
+            raise ValueError(
+                "Visual ACT requires all four image tensors; no state-only fallback"
+            )
+        return self.visual_backbone(images, self.camera_identity)
+
+    def encode_observations(
+        self,
+        state: torch.Tensor,
+        images: Optional[torch.Tensor] = None,
+        *,
+        cached_camera_tokens: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encode proprioception and multi-camera images into shared observation memory."""
+        batch_size = state.shape[0]
+        if state.ndim != 2 or state.shape[1] != self.state_input_dim:
+            raise ValueError("State dimension differs from selected profile")
+        if cached_camera_tokens is None:
+            if (
+                images is None
+                or images.ndim != 5
+                or images.shape[:3] != (batch_size, self.num_cameras, 3)
+            ):
+                raise ValueError(
+                    "Visual ACT requires all four image tensors; no state-only fallback"
+                )
+            camera_tokens = self.visual_backbone(images, self.camera_identity)
+        else:
+            if cached_camera_tokens.shape[0] != batch_size:
+                raise ValueError("Cached camera token batch size mismatch")
+            camera_tokens = cached_camera_tokens
+
+        state_norm = self.normalize_state(state)
+        if self.training and self.config.state_noise_std > 0.0:
+            state_cond = state_norm + torch.randn_like(state_norm) * float(
+                self.config.state_noise_std
+            )
+        else:
+            state_cond = state_norm
+
+        state_token = self.state_proj(state_cond).unsqueeze(1)
+        if self.training and self.config.state_dropout_prob > 0.0:
+            keep = (
+                torch.rand((batch_size, 1, 1), device=state.device)
+                >= float(self.config.state_dropout_prob)
+            ).to(state_token.dtype)
+            state_token = state_token * keep
+
+        obs_memory = torch.cat([state_token, camera_tokens], dim=1)
+        return state_cond, obs_memory
+
     def predict(self, state: torch.Tensor, images: torch.Tensor) -> torch.Tensor:
         """Run prior-only deterministic inference and return physical action chunks."""
         pred_norm, _, _ = self.forward(state=state, images=images)
+        return self.to_physical_actions(pred_norm, state)
+
+    def predict_physical(
+        self,
+        state: torch.Tensor,
+        images: Optional[torch.Tensor] = None,
+        *,
+        cached_camera_tokens: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Prior-only deterministic inference returning physical actions without calling forward()."""
+        _, obs_memory = self.encode_observations(
+            state, images, cached_camera_tokens=cached_camera_tokens
+        )
+        pred_norm = self.action_head.decode_prior(obs_memory)
         return self.to_physical_actions(pred_norm, state)
 
     def reparameterize(self, mu: torch.Tensor, log_var: torch.Tensor) -> torch.Tensor:
@@ -484,48 +637,14 @@ class ACTPolicy(nn.Module):
         ):
             raise ValueError("Action chunk shape differs from configuration")
 
-        state_norm = self.normalize_state(state)
-        if self.training and self.config.state_noise_std > 0.0:
-            state_cond = state_norm + torch.randn_like(state_norm) * float(
-                self.config.state_noise_std
-            )
-        else:
-            state_cond = state_norm
-
-        # 1. CVAE Latent variable sampling
+        state_cond, obs_memory = self.encode_observations(state, images)
         if actions is not None:
             actions_norm = self.encode_target_actions(actions, state)
-            if action_mask is not None:
-                actions_norm = actions_norm * action_mask.unsqueeze(-1).to(actions_norm.dtype)
-            mu, log_var = self.cvae_encoder(state_cond, actions_norm, action_mask)
-            z = self.reparameterize(mu, log_var)
-        else:
-            mu, log_var = None, None
-            # During evaluation, set z = 0 (mean of prior)
-            z = torch.zeros(
-                (B, self.latent_dim), device=state.device, dtype=state.dtype
+            return self.action_head.forward_train(
+                obs_memory, state_cond, actions_norm, action_mask
             )
-
-        # 2. Extract visual features
-        camera_tokens = self.visual_backbone(images, self.camera_identity)
-
-        # 3. Assemble memory conditioning sequence
-        z_token = self.latent_proj(z).unsqueeze(1)  # (B, 1, d_model)
-        state_token = self.state_proj(state_cond).unsqueeze(1)  # (B, 1, d_model)
-        if self.training and self.config.state_dropout_prob > 0.0:
-            keep = (
-                torch.rand((B, 1, 1), device=state.device)
-                >= float(self.config.state_dropout_prob)
-            ).to(state_token.dtype)
-            state_token = state_token * keep
-
-        memory = torch.cat(
-            [z_token, state_token, camera_tokens], dim=1
-        )  # (B, 2+num_cams, d_model)
-
-        # 4. Decode action chunk
-        pred_actions = self.decoder(memory)
-        return pred_actions, mu, log_var
+        pred_actions = self.action_head.decode_prior(obs_memory)
+        return pred_actions, None, None
 
     def compute_loss(
         self,

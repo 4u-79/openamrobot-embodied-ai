@@ -1,0 +1,104 @@
+# =============================================================================
+# OpenAMRobot 2.0 | Deliverable C11 (RC2-AG06 Virtual AI Gym Training Config)
+# configs/c11_act_mujoco_gym.yaml
+#
+# Governance Notice:
+#   - acceptance_status: NOT_VERIFIED_PHYSICAL
+#   - production_acceptance: NOT_VERIFIED
+#   - Intended for C10-verified synthetic/MuJoCo Virtual AI Gym runs (RC2-AG06).
+#   - Passing training or offline metrics NEVER establish physical acceptance.
+# =============================================================================
+
+model:
+  name: "act"
+  robot_type: "openamrobot_2"
+  profile: "lerobot-v0.6.1-bi-openarm-position"
+  schema_revision: "c9-contract-v1"
+  state_dim: 16
+  action_dim: 16
+  chunk_size: 100
+  fps: 30
+  control_hz: 30.0
+  chunk_duration_sec: null
+
+  # Transformer architecture parameters
+  d_model: 256
+  n_heads: 8
+  enc_layers: 4
+  dec_layers: 4
+  dim_feedforward: 512
+  latent_dim: 32
+  dropout: 0.1
+
+  # Vision backbone & cameras (aligned with C9 v1 contract)
+  vision_backbone: "resnet18"
+  pretrained_backbone: true
+  freeze_backbone_bn: true
+  image_imagenet_norm: true
+  spatial_tokens: true
+  image_size: [224, 224]
+  camera_keys:
+    - "observation.images.head"
+    - "observation.images.base"
+    - "observation.images.camera_wrist_left"
+    - "observation.images.camera_wrist_right"
+
+  # State/action parameterization & modular head
+  state_history_steps: 1
+  action_mode: "absolute"
+  action_head: "cvae_transformer"
+  gripper_channel_indices: [7, 15]
+  left_arm_joint_indices: [0, 1, 2, 3, 4, 5, 6]
+  right_arm_joint_indices: [8, 9, 10, 11, 12, 13, 14]
+
+training:
+  batch_size: 16
+  lr: 0.0001
+  backbone_lr_scale: 0.1
+  weight_decay: 0.0001
+  kl_weight: 10.0
+  epochs: 100
+  eval_split: 0.2
+  seed: 42
+  device: "cuda"
+
+  # v0.2 Optimization & normalization hygiene
+  normalize_inputs: true
+  normalize_actions: true
+  norm_eps: 0.000001
+  grad_clip_norm: 1.0
+  warmup_steps: 200
+  lr_schedule: "cosine"
+  min_lr_ratio: 0.05
+  kl_warmup_epochs: 5
+  ema_decay: 0.999
+  save_best_checkpoint: true
+  use_ema_for_best: true
+  min_motion_threshold: 0.0
+  idle_frame_weight: 1.0
+
+  # v0.3 Asymmetry-safe augmentations (horizontal flip strictly prohibited)
+  aug_photometric: true
+  aug_brightness: 0.2
+  aug_contrast: 0.2
+  aug_saturation: 0.2
+  aug_crop_ratio: 0.05
+  aug_random_erasing_prob: 0.15
+  view_dropout_prob: 0.10
+  state_noise_std: 0.0
+  state_dropout_prob: 0.0
+
+loss:
+  type: "l1_plus_kl"
+  l1_weight: 1.0
+  kl_weight: 10.0
+  gripper_loss_weight: 3.0
+  jerk_loss_weight: 0.05
+  fk_loss_weight: 0.0
+  bimanual_coupling_weight: 0.0
+
+preflight_gate:
+  # Informational only: the CLI always enforces fresh canonical C10 QA.
+  mandatory: true
+  gate_source: "dataset_qa"
+  require_source_profile: "SYNTHETIC"

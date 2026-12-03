@@ -131,6 +131,12 @@ class ACTConfig:
     right_arm_joint_indices: List[int] = field(default_factory=list)
     kinematic_chain_spec: Optional[Dict[str, Any]] = None
 
+    # v0.4: Modular action head & offline safety-margin diagnostics
+    action_head: str = "cvae_transformer"
+    joint_lower_limits: Optional[List[float]] = None
+    joint_upper_limits: Optional[List[float]] = None
+    max_action_step_delta: Optional[float] = None
+
     def __post_init__(self) -> None:
         self.image_size = tuple(self.image_size)
 
@@ -356,6 +362,46 @@ class ACTConfig:
             self.kinematic_chain_spec, dict
         ):
             raise ValueError("kinematic_chain_spec must be a dict or None")
+
+        if self.action_head not in ("cvae_transformer", "flow_matching"):
+            raise ValueError("action_head must be 'cvae_transformer' or 'flow_matching'")
+
+        for lim_key in ("joint_lower_limits", "joint_upper_limits"):
+            lim = getattr(self, lim_key)
+            if lim is not None:
+                if (
+                    not isinstance(lim, list)
+                    or len(lim) != self.action_dim
+                    or any(
+                        isinstance(v, bool)
+                        or not isinstance(v, (int, float))
+                        or not math.isfinite(v)
+                        for v in lim
+                    )
+                ):
+                    raise ValueError(
+                        f"{lim_key} must be None or a list of {self.action_dim} finite numbers"
+                    )
+        if (
+            self.joint_lower_limits is not None
+            and self.joint_upper_limits is not None
+            and any(
+                lo > hi
+                for lo, hi in zip(
+                    self.joint_lower_limits, self.joint_upper_limits, strict=True
+                )
+            )
+        ):
+            raise ValueError("joint_lower_limits must be <= joint_upper_limits elementwise")
+
+        if self.max_action_step_delta is not None:
+            if (
+                isinstance(self.max_action_step_delta, bool)
+                or not isinstance(self.max_action_step_delta, (int, float))
+                or not math.isfinite(self.max_action_step_delta)
+                or self.max_action_step_delta <= 0.0
+            ):
+                raise ValueError("max_action_step_delta must be a finite positive number")
         return self
 
     def to_dict(self) -> Dict[str, Any]:
@@ -424,7 +470,19 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
         cfg.spatial_tokens = m.get("spatial_tokens", cfg.spatial_tokens)
         cfg.state_history_steps = m.get("state_history_steps", cfg.state_history_steps)
         cfg.action_mode = m.get("action_mode", cfg.action_mode)
+        cfg.action_head = m.get("action_head", cfg.action_head)
         cfg.image_size = tuple(m.get("image_size", cfg.image_size))
+        if "joint_lower_limits" in m and m["joint_lower_limits"] is not None:
+            cfg.joint_lower_limits = list(m["joint_lower_limits"])
+        elif "joint_lower_limits" in m:
+            cfg.joint_lower_limits = None
+        if "joint_upper_limits" in m and m["joint_upper_limits"] is not None:
+            cfg.joint_upper_limits = list(m["joint_upper_limits"])
+        elif "joint_upper_limits" in m:
+            cfg.joint_upper_limits = None
+        cfg.max_action_step_delta = m.get(
+            "max_action_step_delta", cfg.max_action_step_delta
+        )
         if "camera_keys" in m:
             cfg.camera_keys = list(m["camera_keys"])
             cfg.expected_camera_keys = list(m["camera_keys"])
@@ -527,7 +585,11 @@ def save_config(config: ACTConfig, path: Union[str, Path]) -> None:
             "spatial_tokens": config.spatial_tokens,
             "state_history_steps": config.state_history_steps,
             "action_mode": config.action_mode,
+            "action_head": config.action_head,
             "image_size": list(config.image_size),
+            "joint_lower_limits": config.joint_lower_limits,
+            "joint_upper_limits": config.joint_upper_limits,
+            "max_action_step_delta": config.max_action_step_delta,
             "camera_keys": config.camera_keys,
             "expected_camera_keys": config.expected_camera_keys,
             "channel_names": config.channel_names,

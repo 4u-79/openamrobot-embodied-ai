@@ -23,7 +23,7 @@ from .dataset import (
     partition_episodes,
 )
 from .ema import ModelEMA
-from .evidence import execution_provenance, write_report
+from .evidence import build_model_card, execution_provenance, write_model_card, write_report
 from .gate import TrainingBlockedError, verify_training_gate
 from .inputs import assert_unchanged, bound_snapshot, json_sha256
 from .model import ACTPolicy, build_optimizer_param_groups
@@ -552,6 +552,47 @@ def _train_snapshot(
             ema_ckpt_sha256, encoding="utf-8"
         )
 
+    robot_config_hash = (
+        gate_status.qa_report.get("provenance", {}).get("robot_configuration_hash")
+        if isinstance(gate_status.qa_report, dict)
+        else None
+    )
+    if robot_config_hash is None:
+        sidecars = sorted((dataset_path / "meta/openamrobot/episodes").glob("episode-*"))
+        if sidecars:
+            from ..dataset_qa.strict_io import load_data
+
+            try:
+                sc_data = load_data(sidecars[0])
+                robot_config_hash = (
+                    sc_data.get("openamrobot", {})
+                    .get("provenance", {})
+                    .get("robot_configuration_hash")
+                )
+            except Exception:
+                robot_config_hash = None
+
+    offline_metrics_summary = {
+        "train_loss": train_loss_val,
+        "train_l1_norm": train_l1_norm_val,
+        "train_l1_physical": train_l1_phys_val,
+        "validation_prior_l1": val_loss_val,
+        "validation_prior_l1_physical": val_l1_phys_val,
+    }
+    model_card = build_model_card(
+        checkpoint_sha256=best_ckpt_sha256 or ckpt_sha256,
+        config=config.to_dict(),
+        gate_evidence=gate_evidence,
+        provenance=provenance,
+        train_episodes=train_indices,
+        val_episodes=val_indices,
+        normalization_stats=norm_stats_serializable,
+        training_metrics=offline_metrics_summary,
+        offline_metrics=None,
+        robot_configuration_hash=robot_config_hash,
+    )
+    model_card_json_path, _ = write_model_card(output_dir, model_card)
+
     # 6. Save Training Metadata Summary
     summary = {
         "status": "COMPLETED",
@@ -563,6 +604,7 @@ def _train_snapshot(
         "best_val_l1": best_val_l1 if best_epoch is not None else None,
         "ema_checkpoint_path": str(ema_ckpt_path) if ema_ckpt_path else None,
         "ema_checkpoint_sha256": ema_ckpt_sha256,
+        "model_card_path": str(model_card_json_path),
         "dataset_path": str(original_dataset_path),
         "train_episodes": train_indices,
         "val_episodes": val_indices,
@@ -588,13 +630,7 @@ def _train_snapshot(
         "is_synthetic_override": gate_status.is_synthetic_override,
         "acceptance_status": "NOT_VERIFIED_PHYSICAL",
         "production_acceptance": "NOT_VERIFIED",
-        "offline_metrics": {
-            "train_loss": train_loss_val,
-            "train_l1_norm": train_l1_norm_val,
-            "train_l1_physical": train_l1_phys_val,
-            "validation_prior_l1": val_loss_val,
-            "validation_prior_l1_physical": val_l1_phys_val,
-        },
+        "offline_metrics": offline_metrics_summary,
         "gate_evidence": gate_evidence,
         "provenance": provenance,
     }

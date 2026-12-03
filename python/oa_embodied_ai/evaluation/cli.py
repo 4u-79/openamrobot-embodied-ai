@@ -9,7 +9,12 @@ import torch
 
 from ..training.config import ACTConfig
 from ..training.dataset import find_episode_parquet_files
-from ..training.evidence import execution_provenance, write_report
+from ..training.evidence import (
+    build_model_card,
+    execution_provenance,
+    write_model_card,
+    write_report,
+)
 from ..training.gate import TrainingBlockedError, verify_training_gate
 from ..training.inputs import assert_unchanged, bound_snapshot, file_sha256, json_sha256
 from ..training.model import ACTPolicy
@@ -138,6 +143,39 @@ def evaluate_c11(
         }
     output_report.parent.mkdir(parents=True, exist_ok=True)
     write_report(output_report, report)
+    if mode in ("offline", "both"):
+        robot_config_hash = None
+        sidecars = sorted((dataset_path / "meta/openamrobot/episodes").glob("episode-*"))
+        if sidecars:
+            from ..dataset_qa.strict_io import load_data
+
+            try:
+                sc_data = load_data(sidecars[0])
+                robot_config_hash = (
+                    sc_data.get("openamrobot", {})
+                    .get("provenance", {})
+                    .get("robot_configuration_hash")
+                )
+            except Exception:
+                robot_config_hash = None
+        eval_card = build_model_card(
+            checkpoint_sha256=checkpoint_hash,
+            config=cfg.to_dict(),
+            gate_evidence={
+                "decision": gate.decision,
+                "report_sha256": gate.report_sha256,
+                "input_manifest": gate.input_manifest,
+                "input_manifest_sha256": json_sha256(gate.input_manifest),
+            },
+            provenance=report["provenance"],
+            train_episodes=train_ids,
+            val_episodes=selected,
+            normalization_stats=checkpoint.get("normalization_stats"),
+            training_metrics=None,
+            offline_metrics=offline,
+            robot_configuration_hash=robot_config_hash,
+        )
+        write_model_card(output_report.parent, eval_card)
     return report
 
 
