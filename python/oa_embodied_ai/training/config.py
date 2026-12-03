@@ -137,6 +137,11 @@ class ACTConfig:
     joint_upper_limits: Optional[List[float]] = None
     max_action_step_delta: Optional[float] = None
 
+    # v0.5: Edge runtime receding horizon, caching & latency compensation
+    query_stride: int = 1
+    cache_backbone_features: bool = False
+    execution_delay_steps: int = 0
+
     def __post_init__(self) -> None:
         self.image_size = tuple(self.image_size)
 
@@ -402,6 +407,22 @@ class ACTConfig:
                 or self.max_action_step_delta <= 0.0
             ):
                 raise ValueError("max_action_step_delta must be a finite positive number")
+
+        if type(self.query_stride) is not int or self.query_stride < 1:
+            raise ValueError("query_stride must be a positive integer")
+        if type(self.cache_backbone_features) is not bool:
+            raise ValueError("cache_backbone_features must be a boolean")
+        if (
+            type(self.execution_delay_steps) is not int
+            or not 0 <= self.execution_delay_steps < self.chunk_size
+        ):
+            raise ValueError(
+                "execution_delay_steps must be an integer in [0, chunk_size)"
+            )
+        if self.query_stride > self.chunk_size - self.execution_delay_steps:
+            raise ValueError(
+                "query_stride must be <= chunk_size - execution_delay_steps"
+            )
         return self
 
     def to_dict(self) -> Dict[str, Any]:
@@ -482,6 +503,13 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
             cfg.joint_upper_limits = None
         cfg.max_action_step_delta = m.get(
             "max_action_step_delta", cfg.max_action_step_delta
+        )
+        cfg.query_stride = m.get("query_stride", cfg.query_stride)
+        cfg.cache_backbone_features = m.get(
+            "cache_backbone_features", cfg.cache_backbone_features
+        )
+        cfg.execution_delay_steps = m.get(
+            "execution_delay_steps", cfg.execution_delay_steps
         )
         if "camera_keys" in m:
             cfg.camera_keys = list(m["camera_keys"])
@@ -590,6 +618,9 @@ def save_config(config: ACTConfig, path: Union[str, Path]) -> None:
             "joint_lower_limits": config.joint_lower_limits,
             "joint_upper_limits": config.joint_upper_limits,
             "max_action_step_delta": config.max_action_step_delta,
+            "query_stride": config.query_stride,
+            "cache_backbone_features": config.cache_backbone_features,
+            "execution_delay_steps": config.execution_delay_steps,
             "camera_keys": config.camera_keys,
             "expected_camera_keys": config.expected_camera_keys,
             "channel_names": config.channel_names,

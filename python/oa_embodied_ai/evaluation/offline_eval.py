@@ -29,12 +29,14 @@ def temporal_ensemble_predict(
     chunk_size: int = 100,
     device: str = "cpu",
     ensemble_lambda: float = 0.01,
+    query_stride: int = 1,
+    execution_delay_steps: int = 0,
+    simulate_observation_delay: bool = False,
 ) -> np.ndarray:
     """Exponential-decay temporal ensembling across overlapping ACT chunk predictions.
 
-    Evaluates output of a 15-line Temporal Ensembling buffer (lambda = 0.01).
-    At each step t the model predicts a chunk of chunk_size future actions.
-    Overlapping chunk predictions are accumulated with exp(-lambda * k) weights.
+    Supports receding-horizon querying (`query_stride`) and inference latency
+    compensation (`execution_delay_steps`), matching `ACTInferenceSession` step-for-step.
     """
     T = len(state_sequence)
     if (
@@ -42,19 +44,25 @@ def temporal_ensemble_predict(
         or chunk_size < 1
         or not np.isfinite(ensemble_lambda)
         or ensemble_lambda < 0
+        or query_stride < 1
+        or not 0 <= execution_delay_steps < chunk_size
+        or query_stride > chunk_size - execution_delay_steps
     ):
         raise ValueError("Invalid temporal ensemble inputs")
     action_dim = model.action_dim
     accum = np.zeros((T + chunk_size, action_dim), dtype=np.float64)
     weight_sum = np.zeros(T + chunk_size, dtype=np.float64)
 
-    weights = np.exp(-ensemble_lambda * np.arange(chunk_size, dtype=np.float64))
+    d = int(execution_delay_steps)
+    effective_len = chunk_size - d
+    weights = np.exp(-ensemble_lambda * np.arange(d, chunk_size, dtype=np.float64))
     model.eval()
     with torch.no_grad():
-        for t in range(T):
-            s_t = torch.from_numpy(state_sequence[t : t + 1]).float().to(device)
+        for t in range(0, T, query_stride):
+            obs_t = max(0, t - d) if simulate_observation_delay else t
+            s_t = torch.from_numpy(state_sequence[obs_t : obs_t + 1]).float().to(device)
             img_t = (
-                images_sequence[t : t + 1].to(device)
+                images_sequence[obs_t : obs_t + 1].to(device)
                 if images_sequence is not None
                 else None
             )
@@ -69,8 +77,8 @@ def temporal_ensemble_predict(
             ):
                 raise ValueError("Invalid predicted action chunk")
             pred_np = pred_chunk[0].cpu().numpy().astype(np.float64)
-            accum[t : t + chunk_size] += weights[:, None] * pred_np
-            weight_sum[t : t + chunk_size] += weights
+            accum[t : t + effective_len] += weights[:, None] * pred_np[d:]
+            weight_sum[t : t + effective_len] += weights
 
     safe_w = np.where(weight_sum[:T] > 0.0, weight_sum[:T], 1.0)
     return (accum[:T] / safe_w[:, None]).astype(np.float32)
@@ -385,6 +393,8 @@ def run_offline_eval(
             chunk_size=config.chunk_size,
             device=device,
             ensemble_lambda=ensemble_lambda,
+            query_stride=config.query_stride,
+            execution_delay_steps=config.execution_delay_steps,
         )
         disc = compute_chunk_discontinuity(
             model=model,
