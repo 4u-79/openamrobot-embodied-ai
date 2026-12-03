@@ -10,13 +10,14 @@ safety acceptance (NOT_VERIFIED_PHYSICAL).
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, Optional, Sequence, Tuple
+from collections.abc import Sequence
+from typing import Any
 
 import torch
 
 # Nominal 7-DOF serial revolute chain per OpenArm 2.0 side (metres, unit axes).
 # Callers may override via ACTConfig.kinematic_chain_spec.
-DEFAULT_OPENARM_7DOF_CHAIN: Dict[str, Any] = {
+DEFAULT_OPENARM_7DOF_CHAIN: dict[str, Any] = {
     "left": {
         "base_offset": [0.0, 0.20, 0.0],
         "joints": [
@@ -67,7 +68,7 @@ def rodrigues_rotation_matrix(axis: torch.Tensor, angle: torch.Tensor) -> torch.
 
 def compute_arm_tcp_positions(
     joint_angles: torch.Tensor,
-    chain_spec: Optional[Dict[str, Any]] = None,
+    chain_spec: dict[str, Any] | None = None,
     *,
     side: str = "left",
     angle_unit: str = "radian",
@@ -76,7 +77,7 @@ def compute_arm_tcp_positions(
     if angle_unit not in ("radian", "degree"):
         raise ValueError("angle_unit must be 'radian' or 'degree'")
     spec_root = chain_spec or DEFAULT_OPENARM_7DOF_CHAIN
-    side_spec = spec_root[side] if side in spec_root else spec_root
+    side_spec = spec_root.get(side, spec_root)
     joints = side_spec["joints"]
     if joint_angles.shape[-1] != len(joints):
         raise ValueError(
@@ -117,13 +118,13 @@ def compute_arm_tcp_positions(
 def compute_fk_and_bimanual_loss(
     pred_physical: torch.Tensor,
     target_physical: torch.Tensor,
-    action_mask: Optional[torch.Tensor],
+    action_mask: torch.Tensor | None,
     left_indices: Sequence[int],
     right_indices: Sequence[int],
-    chain_spec: Optional[Dict[str, Any]] = None,
+    chain_spec: dict[str, Any] | None = None,
     *,
     angle_unit: str = "radian",
-) -> Tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute masked task-space TCP L1 loss and inter-arm bimanual coupling loss."""
     zero = pred_physical.sum() * 0.0
     has_left = len(left_indices) > 0

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
-from typing import Any, Deque, Dict, Optional, Union
+from typing import Any
 
 import numpy as np
 import torch
@@ -26,11 +26,11 @@ class ACTInferenceSession:
         *,
         device: str = "cpu",
         ensemble_lambda: float = 0.01,
-        query_stride: Optional[int] = None,
-        execution_delay_steps: Optional[int] = None,
-        cache_backbone_features: Optional[bool] = None,
-        guard_config: Optional[ActionGuardConfig] = None,
-        checkpoint_sha256: Optional[str] = None,
+        query_stride: int | None = None,
+        execution_delay_steps: int | None = None,
+        cache_backbone_features: bool | None = None,
+        guard_config: ActionGuardConfig | None = None,
+        checkpoint_sha256: str | None = None,
     ) -> None:
         config.validate()
         self.model = model.to(device).eval()
@@ -71,26 +71,26 @@ class ACTInferenceSession:
         self.guard = BoundedActionFilter(config.action_dim, effective_guard_cfg)
 
         self._step_index = 0
-        self._state_buffer: Deque[np.ndarray] = deque(maxlen=config.state_history_steps)
-        self._accum: Dict[int, np.ndarray] = {}
-        self._weight_sum: Dict[int, float] = {}
+        self._state_buffer: deque[np.ndarray] = deque(maxlen=config.state_history_steps)
+        self._accum: dict[int, np.ndarray] = {}
+        self._weight_sum: dict[int, float] = {}
         self._cached_image_key: Any = None
-        self._cached_camera_tokens: Optional[torch.Tensor] = None
+        self._cached_camera_tokens: torch.Tensor | None = None
 
     @classmethod
     def from_checkpoint(
         cls,
-        checkpoint_path: Union[str, Path],
+        checkpoint_path: str | Path,
         *,
-        expected_sha256: Optional[str] = None,
+        expected_sha256: str | None = None,
         verify_sidecar_sha256: bool = True,
         device: str = "cpu",
         ensemble_lambda: float = 0.01,
-        query_stride: Optional[int] = None,
-        execution_delay_steps: Optional[int] = None,
-        cache_backbone_features: Optional[bool] = None,
-        guard_config: Optional[ActionGuardConfig] = None,
-    ) -> "ACTInferenceSession":
+        query_stride: int | None = None,
+        execution_delay_steps: int | None = None,
+        cache_backbone_features: bool | None = None,
+        guard_config: ActionGuardConfig | None = None,
+    ) -> ACTInferenceSession:
         """Load a SHA-256-verified C11 checkpoint into a ready inference session."""
         ckpt_path = Path(checkpoint_path)
         actual_sha256 = file_sha256(ckpt_path)
@@ -135,7 +135,9 @@ class ACTInferenceSession:
         self._cached_camera_tokens = None
         self.guard.reset()
 
-    def _prepare_state_tensor(self, state: np.ndarray | torch.Tensor) -> tuple[torch.Tensor, np.ndarray]:
+    def _prepare_state_tensor(
+        self, state: np.ndarray | torch.Tensor
+    ) -> tuple[torch.Tensor, np.ndarray]:
         arr = (
             state.detach().cpu().numpy().astype(np.float32)
             if isinstance(state, torch.Tensor)
@@ -173,7 +175,7 @@ class ACTInferenceSession:
         arm_status: str = "UNKNOWN",
         permit_motion: bool = True,
         apply_guard: bool = False,
-    ) -> Union[np.ndarray, FilteredActionResult]:
+    ) -> np.ndarray | FilteredActionResult:
         """Advance one control tick, querying the policy every query_stride steps."""
         state_tensor, current_state = self._prepare_state_tensor(state)
         t = self._step_index
@@ -207,7 +209,10 @@ class ACTInferenceSession:
                     cached_camera_tokens=cached_tokens,
                 )
             pred_np = pred_chunk[0].detach().cpu().numpy().astype(np.float64)
-            if pred_np.shape != (self.config.chunk_size, self.config.action_dim) or not np.isfinite(pred_np).all():
+            if (
+                pred_np.shape != (self.config.chunk_size, self.config.action_dim)
+                or not np.isfinite(pred_np).all()
+            ):
                 raise ValueError("Invalid predicted action chunk")
 
             d = self.execution_delay_steps

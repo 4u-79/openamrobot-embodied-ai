@@ -6,7 +6,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 
 from .inputs import file_sha256, json_sha256
 
@@ -70,16 +70,16 @@ def write_report(path, report):
 def build_model_card(
     *,
     checkpoint_sha256: str,
-    config: Dict[str, Any],
-    gate_evidence: Dict[str, Any],
-    provenance: Dict[str, Any],
+    config: dict[str, Any],
+    gate_evidence: dict[str, Any],
+    provenance: dict[str, Any],
     train_episodes: list[int],
     val_episodes: list[int],
-    normalization_stats: Dict[str, Any] | None = None,
-    training_metrics: Dict[str, Any] | None = None,
-    offline_metrics: Dict[str, Any] | None = None,
+    normalization_stats: dict[str, Any] | None = None,
+    training_metrics: dict[str, Any] | None = None,
+    offline_metrics: dict[str, Any] | None = None,
     robot_configuration_hash: str | None = None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Assemble an auditable C11 model card with explicit NOT_VERIFIED boundaries."""
     manifest = gate_evidence.get("input_manifest", {})
     return {
@@ -121,7 +121,7 @@ def build_model_card(
     }
 
 
-def write_model_card(output_dir: Path, card: Dict[str, Any]) -> tuple[Path, Path]:
+def write_model_card(output_dir: Path, card: dict[str, Any]) -> tuple[Path, Path]:
     """Write model_card.json and model_card.md into output_dir."""
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)

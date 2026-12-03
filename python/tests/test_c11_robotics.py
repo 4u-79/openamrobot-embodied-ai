@@ -6,7 +6,6 @@ from __future__ import annotations
 import inspect
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 import torch
 import torchvision.models as tv_models
@@ -40,20 +39,28 @@ def test_analytical_fk_zero_and_90deg_plus_gradcheck():
         }
     }
     q_zero = torch.zeros((1, 2), dtype=torch.float64)
-    p_zero = compute_arm_tcp_positions(q_zero, simple_chain, side="left", angle_unit="radian")
+    p_zero = compute_arm_tcp_positions(
+        q_zero, simple_chain, side="left", angle_unit="radian"
+    )
     assert torch.allclose(
         p_zero, torch.tensor([[1.0, 0.25, 1.0]], dtype=torch.float64), atol=1e-6
     )
 
     # Rotate +90 deg around Z at joint 0 -> +X link goes to +Y; +90 deg around Y -> +Z goes to +X
     # With local frame: rot_z(90) maps local [1, 0, 0] to [0, 1, 0], then rot_y(90) maps local [0, 0, 1] to [1, 0, 0] -> world [0, 1, 0]
-    q_90 = torch.tensor([[torch.pi / 2.0, torch.pi / 2.0]], dtype=torch.float64, requires_grad=True)
-    p_90 = compute_arm_tcp_positions(q_90, simple_chain, side="left", angle_unit="radian")
+    q_90 = torch.tensor(
+        [[torch.pi / 2.0, torch.pi / 2.0]], dtype=torch.float64, requires_grad=True
+    )
+    p_90 = compute_arm_tcp_positions(
+        q_90, simple_chain, side="left", angle_unit="radian"
+    )
     assert torch.allclose(
         p_90, torch.tensor([[0.0, 2.25, 0.0]], dtype=torch.float64), atol=1e-6
     )
     assert torch.autograd.gradcheck(
-        lambda q: compute_arm_tcp_positions(q, simple_chain, side="left", angle_unit="radian"),
+        lambda q: compute_arm_tcp_positions(
+            q, simple_chain, side="left", angle_unit="radian"
+        ),
         (q_90,),
         eps=1e-6,
         atol=1e-4,
@@ -68,7 +75,7 @@ def test_fk_and_bimanual_coupling_losses_are_differentiable():
         pred,
         target,
         mask,
-        left_indices=list(range(0, 7)),
+        left_indices=list(range(7)),
         right_indices=list(range(8, 15)),
         angle_unit="radian",
     )
@@ -176,7 +183,7 @@ def test_delta_action_mode_roundtrip_and_eval(synthetic_inputs, tiny_config, tmp
     tiny_config.jerk_loss_weight = 0.05
     tiny_config.fk_loss_weight = 0.1
     tiny_config.bimanual_coupling_weight = 0.1
-    tiny_config.left_arm_joint_indices = list(range(0, 7))
+    tiny_config.left_arm_joint_indices = list(range(7))
     tiny_config.right_arm_joint_indices = list(range(8, 15))
     tiny_config.epochs = 2
 
@@ -215,10 +222,9 @@ def test_delta_action_mode_roundtrip_and_eval(synthetic_inputs, tiny_config, tmp
             img_in = sample["images"].unsqueeze(0)
             pred_norm, _, _ = reloaded(s_in, img_in)
             pred_phys = reloaded.predict(s_in, img_in)
-            expected = (
-                reloaded.unnormalize_actions(pred_norm)
-                + s_in[:, -tiny_config.state_dim :].unsqueeze(1)
-            )
+            expected = reloaded.unnormalize_actions(pred_norm) + s_in[
+                :, -tiny_config.state_dim :
+            ].unsqueeze(1)
             assert torch.allclose(pred_phys, expected, atol=1e-6)
 
         seq = build_state_history_sequence(ds.episodes_data[0]["states"], 2)
@@ -272,4 +278,6 @@ def test_jerk_loss_respects_is_pad_mask_and_mirrored_grippers(tiny_config):
     assert torch.allclose(loss_a["l1_loss"], loss_b["l1_loss"])
     loss_b["loss"].backward()
     assert torch.isfinite(pred_b.grad).all()
-    assert torch.allclose(pred_b.grad[:, 3:, :], torch.zeros_like(pred_b.grad[:, 3:, :]))
+    assert torch.allclose(
+        pred_b.grad[:, 3:, :], torch.zeros_like(pred_b.grad[:, 3:, :])
+    )

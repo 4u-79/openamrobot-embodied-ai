@@ -145,8 +145,12 @@ def evaluate_c11(
     write_report(output_report, report)
     if mode in ("offline", "both"):
         robot_config_hash = None
-        sidecars = sorted((dataset_path / "meta/openamrobot/episodes").glob("episode-*"))
+        sidecars = sorted(
+            (dataset_path / "meta/openamrobot/episodes").glob("episode-*")
+        )
         if sidecars:
+            from yaml import YAMLError
+
             from ..dataset_qa.strict_io import load_data
 
             try:
@@ -156,7 +160,14 @@ def evaluate_c11(
                     .get("provenance", {})
                     .get("robot_configuration_hash")
                 )
-            except Exception:
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                YAMLError,
+            ):
                 robot_config_hash = None
         eval_card = build_model_card(
             checkpoint_sha256=checkpoint_hash,

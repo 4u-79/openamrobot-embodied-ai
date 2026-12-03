@@ -4,11 +4,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Dict, Iterator
 
 import torch
-import torch.nn as nn
+from torch import nn
 
 
 class ModelEMA:
@@ -23,7 +23,7 @@ class ModelEMA:
         ):
             raise ValueError("EMA decay must be in (0.0, 1.0)")
         self.decay = float(decay)
-        self.shadow: Dict[str, torch.Tensor] = {
+        self.shadow: dict[str, torch.Tensor] = {
             name: tensor.detach().clone() for name, tensor in model.state_dict().items()
         }
 
@@ -35,11 +35,13 @@ class ModelEMA:
         for name, current in model.state_dict().items():
             target = self.shadow[name]
             if torch.is_floating_point(target):
-                target.mul_(decay).add_(current.detach().to(target.device), alpha=one_minus_decay)
+                target.mul_(decay).add_(
+                    current.detach().to(target.device), alpha=one_minus_decay
+                )
             else:
                 target.copy_(current.detach().to(target.device))
 
-    def state_dict(self) -> Dict[str, torch.Tensor]:
+    def state_dict(self) -> dict[str, torch.Tensor]:
         """Return a cloned state_dict of the EMA shadow tensors."""
         return {name: tensor.clone() for name, tensor in self.shadow.items()}
 

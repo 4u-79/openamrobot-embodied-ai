@@ -13,17 +13,17 @@ import importlib.util
 import json
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any
 
 import numpy as np
 import torch
-import torch.nn as nn
-
 from oa_embodied_ai.training.config import ACTConfig
 from oa_embodied_ai.training.evidence import execution_provenance
 from oa_embodied_ai.training.inputs import file_sha256
 from oa_embodied_ai.training.model import ACTPolicy
+from torch import nn
 
 
 class ACTExportWrapper(nn.Module):
@@ -38,7 +38,7 @@ class ACTExportWrapper(nn.Module):
 
 
 def _verify_checkpoint_digest(
-    checkpoint_path: Path, expected_sha256: Optional[str] = None
+    checkpoint_path: Path, expected_sha256: str | None = None
 ) -> str:
     actual = file_sha256(checkpoint_path)
     if expected_sha256 is not None and actual != expected_sha256:
@@ -63,9 +63,9 @@ def export_policy_bundle(
     device: str = "cpu",
     benchmark_iters: int = 20,
     warmup_iters: int = 5,
-    expected_sha256: Optional[str] = None,
+    expected_sha256: str | None = None,
     parity_atol: float = 1e-5,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Verify checkpoint, export TorchScript/ONNX, check parity, and benchmark latency."""
     if export_format not in ("torchscript", "onnx", "both"):
         raise ValueError("export_format must be 'torchscript', 'onnx', or 'both'")
@@ -102,10 +102,10 @@ def export_policy_bundle(
     with torch.no_grad():
         eager_out = wrapper(dummy_state, dummy_images)
 
-    ts_path: Optional[Path] = None
-    ts_sha256: Optional[str] = None
-    max_abs_diff: Optional[float] = None
-    timings_ms: List[float] = []
+    ts_path: Path | None = None
+    ts_sha256: str | None = None
+    max_abs_diff: float | None = None
+    timings_ms: list[float] = []
 
     if export_format in ("torchscript", "both"):
         with torch.no_grad():
@@ -145,8 +145,8 @@ def export_policy_bundle(
                 _ = wrapper(dummy_state, dummy_images)
                 timings_ms.append((time.perf_counter() - t0) * 1000.0)
 
-    onnx_path: Optional[Path] = None
-    onnx_sha256: Optional[str] = None
+    onnx_path: Path | None = None
+    onnx_sha256: str | None = None
     if export_format in ("onnx", "both"):
         onnx_path = output_dir / "act_policy_exported.onnx"
         torch.onnx.export(
@@ -219,11 +219,13 @@ def export_policy_bundle(
         f"- **Tick Budget ({cfg.control_hz} Hz):** `{tick_budget_ms:.3f} ms` (query_stride={cfg.query_stride}, amortized p50={p50_ms / cfg.query_stride:.3f} ms/tick)",
         "",
     ]
-    (output_dir / "export_manifest.md").write_text("\n".join(md_lines), encoding="utf-8")
+    (output_dir / "export_manifest.md").write_text(
+        "\n".join(md_lines), encoding="utf-8"
+    )
     return manifest
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -252,7 +254,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 3
-    except Exception as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"Export failed: {exc}", file=sys.stderr)
         return 1
 

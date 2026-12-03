@@ -10,11 +10,11 @@ Resolves C10->C11 handoff findings:
 from __future__ import annotations
 
 import math
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 import torch
-import torch.nn as nn
-import torchvision.models as models
+from torch import nn
+from torchvision import models
 
 from .config import ACTConfig
 from .kinematics import compute_fk_and_bimanual_loss
@@ -180,7 +180,7 @@ class CVAEEncoder(nn.Module):
 
     def forward(
         self, state: torch.Tensor, actions: torch.Tensor, action_mask=None
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode state and target actions into latent distribution parameters.
 
         Args:
@@ -276,8 +276,8 @@ class ActionHead(nn.Module):
         obs_memory: torch.Tensor,
         state_cond: torch.Tensor,
         actions_norm: torch.Tensor,
-        action_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        action_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         raise NotImplementedError
 
     def decode_prior(self, obs_memory: torch.Tensor) -> torch.Tensor:
@@ -323,10 +323,12 @@ class CVAETransformerActionHead(ActionHead):
         obs_memory: torch.Tensor,
         state_cond: torch.Tensor,
         actions_norm: torch.Tensor,
-        action_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        action_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         if action_mask is not None:
-            actions_norm = actions_norm * action_mask.unsqueeze(-1).to(actions_norm.dtype)
+            actions_norm = actions_norm * action_mask.unsqueeze(-1).to(
+                actions_norm.dtype
+            )
         mu, log_var = self.cvae_encoder(state_cond, actions_norm, action_mask)
         z = self.reparameterize(mu, log_var)
         z_token = self.latent_proj(z).unsqueeze(1)
@@ -390,10 +392,18 @@ class ACTPolicy(nn.Module):
         self.action_head = build_action_head(config, self.state_input_dim)
 
         # Registered per-channel normalization buffers (identity until stats are set)
-        self.register_buffer("state_mean", torch.zeros(config.state_dim, dtype=torch.float32))
-        self.register_buffer("state_std", torch.ones(config.state_dim, dtype=torch.float32))
-        self.register_buffer("action_mean", torch.zeros(config.action_dim, dtype=torch.float32))
-        self.register_buffer("action_std", torch.ones(config.action_dim, dtype=torch.float32))
+        self.register_buffer(
+            "state_mean", torch.zeros(config.state_dim, dtype=torch.float32)
+        )
+        self.register_buffer(
+            "state_std", torch.ones(config.state_dim, dtype=torch.float32)
+        )
+        self.register_buffer(
+            "action_mean", torch.zeros(config.action_dim, dtype=torch.float32)
+        )
+        self.register_buffer(
+            "action_std", torch.ones(config.action_dim, dtype=torch.float32)
+        )
         self.register_buffer("has_norm_stats", torch.tensor(False, dtype=torch.bool))
 
     @property
@@ -425,10 +435,18 @@ class ACTPolicy(nn.Module):
         action_std: torch.Tensor | Any,
     ) -> None:
         """Store per-channel normalization statistics inside registered buffers."""
-        s_mean = torch.as_tensor(state_mean, dtype=torch.float32, device=self.state_mean.device)
-        s_std = torch.as_tensor(state_std, dtype=torch.float32, device=self.state_std.device)
-        a_mean = torch.as_tensor(action_mean, dtype=torch.float32, device=self.action_mean.device)
-        a_std = torch.as_tensor(action_std, dtype=torch.float32, device=self.action_std.device)
+        s_mean = torch.as_tensor(
+            state_mean, dtype=torch.float32, device=self.state_mean.device
+        )
+        s_std = torch.as_tensor(
+            state_std, dtype=torch.float32, device=self.state_std.device
+        )
+        a_mean = torch.as_tensor(
+            action_mean, dtype=torch.float32, device=self.action_mean.device
+        )
+        a_std = torch.as_tensor(
+            action_std, dtype=torch.float32, device=self.action_std.device
+        )
 
         if s_mean.shape != (self.state_dim,) or s_std.shape != (self.state_dim,):
             raise ValueError("State normalization stats shape mismatch")
@@ -465,25 +483,33 @@ class ACTPolicy(nn.Module):
         if not self.config.normalize_inputs:
             return state
         if state.shape[-1] == self.state_dim:
-            return (state - self.state_mean.to(state.dtype)) / self.state_std.to(state.dtype)
+            return (state - self.state_mean.to(state.dtype)) / self.state_std.to(
+                state.dtype
+            )
         steps = state.shape[-1] // self.state_dim
         reshaped = state.view(*state.shape[:-1], steps, self.state_dim)
-        normed = (reshaped - self.state_mean.to(state.dtype)) / self.state_std.to(state.dtype)
+        normed = (reshaped - self.state_mean.to(state.dtype)) / self.state_std.to(
+            state.dtype
+        )
         return normed.reshape(*state.shape[:-1], steps * self.state_dim)
 
     def normalize_actions(self, actions: torch.Tensor) -> torch.Tensor:
         """Z-score normalize action chunks."""
         if not self.config.normalize_actions:
             return actions
-        return (actions - self.action_mean.to(actions.dtype)) / self.action_std.to(actions.dtype)
+        return (actions - self.action_mean.to(actions.dtype)) / self.action_std.to(
+            actions.dtype
+        )
 
     def unnormalize_actions(self, actions: torch.Tensor) -> torch.Tensor:
         """Invert Z-score normalization back to model target space."""
         if not self.config.normalize_actions:
             return actions
-        return actions * self.action_std.to(actions.dtype) + self.action_mean.to(actions.dtype)
+        return actions * self.action_std.to(actions.dtype) + self.action_mean.to(
+            actions.dtype
+        )
 
-    def train(self, mode: bool = True) -> "ACTPolicy":
+    def train(self, mode: bool = True) -> ACTPolicy:
         """Preserve frozen backbone BatchNorm stats in eval mode during training."""
         super().train(mode)
         if mode and self.config.pretrained_backbone and self.config.freeze_backbone_bn:
@@ -495,7 +521,7 @@ class ACTPolicy(nn.Module):
         return state[:, -self.state_dim :]
 
     def to_physical_actions(
-        self, pred_norm: torch.Tensor, state: Optional[torch.Tensor] = None
+        self, pred_norm: torch.Tensor, state: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Convert normalized network outputs back to physical action units."""
         unnorm = self.unnormalize_actions(pred_norm)
@@ -508,7 +534,7 @@ class ACTPolicy(nn.Module):
         return unnorm
 
     def encode_target_actions(
-        self, raw_actions: torch.Tensor, state: Optional[torch.Tensor] = None
+        self, raw_actions: torch.Tensor, state: torch.Tensor | None = None
     ) -> torch.Tensor:
         """Convert physical target action chunks into normalized training target space."""
         if self.config.action_mode == "delta":
@@ -523,7 +549,11 @@ class ACTPolicy(nn.Module):
 
     def encode_visual(self, images: torch.Tensor) -> torch.Tensor:
         """Validate and encode multi-camera images into visual patch tokens."""
-        if images is None or images.ndim != 5 or images.shape[1:3] != (self.num_cameras, 3):
+        if (
+            images is None
+            or images.ndim != 5
+            or images.shape[1:3] != (self.num_cameras, 3)
+        ):
             raise ValueError(
                 "Visual ACT requires all four image tensors; no state-only fallback"
             )
@@ -532,10 +562,10 @@ class ACTPolicy(nn.Module):
     def encode_observations(
         self,
         state: torch.Tensor,
-        images: Optional[torch.Tensor] = None,
+        images: torch.Tensor | None = None,
         *,
-        cached_camera_tokens: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        cached_camera_tokens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode proprioception and multi-camera images into shared observation memory."""
         batch_size = state.shape[0]
         if state.ndim != 2 or state.shape[1] != self.state_input_dim:
@@ -582,9 +612,9 @@ class ACTPolicy(nn.Module):
     def predict_physical(
         self,
         state: torch.Tensor,
-        images: Optional[torch.Tensor] = None,
+        images: torch.Tensor | None = None,
         *,
-        cached_camera_tokens: Optional[torch.Tensor] = None,
+        cached_camera_tokens: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Prior-only deterministic inference returning physical actions without calling forward()."""
         _, obs_memory = self.encode_observations(
@@ -603,10 +633,10 @@ class ACTPolicy(nn.Module):
     def forward(
         self,
         state: torch.Tensor,
-        images: Optional[torch.Tensor] = None,
-        actions: Optional[torch.Tensor] = None,
-        action_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        images: torch.Tensor | None = None,
+        actions: torch.Tensor | None = None,
+        action_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """Forward pass of ACT policy.
 
         Args:
@@ -650,22 +680,25 @@ class ACTPolicy(nn.Module):
         self,
         pred_actions: torch.Tensor,
         target_actions: torch.Tensor,
-        mu: Optional[torch.Tensor],
-        log_var: Optional[torch.Tensor],
-        action_mask: Optional[torch.Tensor] = None,
+        mu: torch.Tensor | None,
+        log_var: torch.Tensor | None,
+        action_mask: torch.Tensor | None = None,
         l1_weight: float = 1.0,
         kl_weight: float = 10.0,
-        sample_weights: Optional[torch.Tensor] = None,
-        state: Optional[torch.Tensor] = None,
-        raw_target_actions: Optional[torch.Tensor] = None,
-    ) -> Dict[str, torch.Tensor]:
+        sample_weights: torch.Tensor | None = None,
+        state: torch.Tensor | None = None,
+        raw_target_actions: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
         """Compute combined L1 (gripper-weighted), KL, jerk, FK, and bimanual losses."""
         l1_diff = torch.abs(pred_actions - target_actions)
 
         channel_weights = torch.ones(
             self.action_dim, dtype=pred_actions.dtype, device=pred_actions.device
         )
-        if self.config.gripper_channel_indices and self.config.gripper_loss_weight != 1.0:
+        if (
+            self.config.gripper_channel_indices
+            and self.config.gripper_loss_weight != 1.0
+        ):
             channel_weights[self.config.gripper_channel_indices] = float(
                 self.config.gripper_loss_weight
             )
@@ -707,12 +740,18 @@ class ACTPolicy(nn.Module):
             )
             if action_mask is not None:
                 valid_3 = (
-                    action_mask[:, 2:].bool()
-                    & action_mask[:, 1:-1].bool()
-                    & action_mask[:, :-2].bool()
-                ).unsqueeze(-1).to(pred_actions.dtype)
+                    (
+                        action_mask[:, 2:].bool()
+                        & action_mask[:, 1:-1].bool()
+                        & action_mask[:, :-2].bool()
+                    )
+                    .unsqueeze(-1)
+                    .to(pred_actions.dtype)
+                )
                 if sample_weights is not None:
-                    valid_3 = valid_3 * sample_weights.view(-1, 1, 1).to(pred_actions.dtype)
+                    valid_3 = valid_3 * sample_weights.view(-1, 1, 1).to(
+                        pred_actions.dtype
+                    )
                 j_denom = valid_3.sum() * self.action_dim
                 if float(j_denom.detach()) > 0.0:
                     jerk_loss = (torch.abs(d2) * valid_3).sum() / j_denom
@@ -771,25 +810,27 @@ class ACTPolicy(nn.Module):
 
 def build_optimizer_param_groups(
     policy: ACTPolicy, config: ACTConfig
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Build differential LR parameter groups for visual backbone vs transformer policy."""
     backbone_params = [
         p for p in policy.visual_backbone.stem.parameters() if p.requires_grad
     ]
     backbone_ids = {id(p) for p in backbone_params}
     other_params = [
-        p
-        for p in policy.parameters()
-        if p.requires_grad and id(p) not in backbone_ids
+        p for p in policy.parameters() if p.requires_grad and id(p) not in backbone_ids
     ]
-    groups: List[Dict[str, Any]] = []
+    groups: list[dict[str, Any]] = []
     if backbone_params:
         backbone_lr = (
             float(config.lr) * float(config.backbone_lr_scale)
             if config.pretrained_backbone
             else float(config.lr)
         )
-        groups.append({"name": "backbone", "params": backbone_params, "lr": backbone_lr})
+        groups.append(
+            {"name": "backbone", "params": backbone_params, "lr": backbone_lr}
+        )
     if other_params:
-        groups.append({"name": "policy", "params": other_params, "lr": float(config.lr)})
+        groups.append(
+            {"name": "policy", "params": other_params, "lr": float(config.lr)}
+        )
     return groups

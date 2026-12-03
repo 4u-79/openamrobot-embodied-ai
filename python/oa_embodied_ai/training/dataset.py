@@ -16,9 +16,10 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any
 
 import numpy as np
 import torch
@@ -41,7 +42,7 @@ class ImagePreprocessor:
 
     def __init__(
         self,
-        image_size: Tuple[int, int] = (224, 224),
+        image_size: tuple[int, int] = (224, 224),
         normalize: bool = True,
     ) -> None:
         self.image_size = image_size
@@ -50,16 +51,14 @@ class ImagePreprocessor:
         self.norm_transform = (
             T.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD) if normalize else None
         )
-        transform_list: List[Any] = [self.resize_transform]
+        transform_list: list[Any] = [self.resize_transform]
         if self.norm_transform is not None:
             transform_list.append(self.norm_transform)
         self.transform = T.Compose(transform_list)
 
     def to_float_resized(self, img_tensor: torch.Tensor) -> torch.Tensor:
         """Resize tensor and scale to [0, 1] float without ImageNet normalization."""
-        if img_tensor.dtype == torch.uint8:
-            img_tensor = img_tensor.float() / 255.0
-        elif img_tensor.max() > 1.0:
+        if img_tensor.dtype == torch.uint8 or img_tensor.max() > 1.0:
             img_tensor = img_tensor.float() / 255.0
         else:
             img_tensor = img_tensor.float()
@@ -93,7 +92,7 @@ class NativeEpisode:
     metadata: dict
 
 
-def find_episode_parquet_files(dataset_path: Path) -> List[NativeEpisode]:
+def find_episode_parquet_files(dataset_path: Path) -> list[NativeEpisode]:
     """Resolve native data_path and episode metadata, without filename guessing."""
     root = Path(dataset_path).resolve()
     info, _, episodes = native_metadata(root)
@@ -133,9 +132,17 @@ _CAPTURE_CACHE: dict[tuple[int, str], Any] = {}
 _MAX_CACHED_CAPTURES = 16
 
 
-def release_capture_cache(prefix: Optional[str] = None) -> None:
+def release_capture_cache(prefix: str | None = None) -> None:
     """Release and clear cached VideoCapture instances, optionally filtered by path prefix."""
     import os
+    import sys
+
+    cv2_mod = sys.modules.get("cv2")
+    release_errors: tuple[type[BaseException], ...] = (
+        (OSError, RuntimeError, AttributeError, cv2_mod.error)
+        if cv2_mod is not None and hasattr(cv2_mod, "error")
+        else (OSError, RuntimeError, AttributeError)
+    )
 
     if prefix is None:
         to_remove = list(_CAPTURE_CACHE.keys())
@@ -151,8 +158,8 @@ def release_capture_cache(prefix: Optional[str] = None) -> None:
         if cap is not None:
             try:
                 cap.release()
-            except Exception:
-                pass
+            except release_errors as exc:
+                LOG.debug("Failed to release capture handle %s: %s", k, exc)
 
 
 def extract_video_frame(video_path, frame_idx):
@@ -296,9 +303,9 @@ class MultiCameraACTDataset(Dataset):
         episode_paths,
         config,
         load_images=True,
-        normalize_images: Optional[bool] = None,
+        normalize_images: bool | None = None,
         is_train: bool = False,
-        aug_seed: Optional[int] = None,
+        aug_seed: int | None = None,
     ):
         config.validate()
         import cv2  # noqa: F401 - require the actual training decoder before model startup
@@ -328,7 +335,7 @@ class MultiCameraACTDataset(Dataset):
 
             self.augmenter = AsymmetrySafeAugmenter(config, seed=aug_seed)
         self.samples = []
-        self.episodes_data: List[Dict[str, Any]] = []
+        self.episodes_data: list[dict[str, Any]] = []
         self._load_dataset_index()
         if not self.samples:
             raise ValueError("No samples in selected native episodes")
@@ -420,14 +427,14 @@ class MultiCameraACTDataset(Dataset):
             )
             for t in range(len(rows)):
                 self.samples.append(
-                    dict(
-                        episode_index=index,
-                        time_step=t,
-                        state=state_hist[t],
-                        state_current=states[t],
-                        act_raw=actions,
-                        video_map=videos,
-                    )
+                    {
+                        "episode_index": index,
+                        "time_step": t,
+                        "state": state_hist[t],
+                        "state_current": states[t],
+                        "act_raw": actions,
+                        "video_map": videos,
+                    }
                 )
 
     def __len__(self):
@@ -478,12 +485,12 @@ class MultiCameraACTDataset(Dataset):
 
 
 def compute_channel_normalization_stats(
-    source: MultiCameraACTDataset | Sequence[Tuple[np.ndarray, np.ndarray]],
+    source: MultiCameraACTDataset | Sequence[tuple[np.ndarray, np.ndarray]],
     *,
     eps: float = 1e-6,
     action_mode: str = "absolute",
-    chunk_size: Optional[int] = None,
-) -> Dict[str, Any]:
+    chunk_size: int | None = None,
+) -> dict[str, Any]:
     """Compute per-channel mean/std strictly from training episodes without video decode.
 
     Channels with standard deviation below ``eps`` (constant channels such as fixed
@@ -509,8 +516,14 @@ def compute_channel_normalization_stats(
     for states, actions in pairs:
         states_arr = np.asarray(states, dtype=np.float64)
         actions_arr = np.asarray(actions, dtype=np.float64)
-        if states_arr.ndim != 2 or actions_arr.ndim != 2 or len(states_arr) != len(actions_arr):
-            raise ValueError("Episode state/action arrays must be 2D with matching length")
+        if (
+            states_arr.ndim != 2
+            or actions_arr.ndim != 2
+            or len(states_arr) != len(actions_arr)
+        ):
+            raise ValueError(
+                "Episode state/action arrays must be 2D with matching length"
+            )
         if len(states_arr) == 0:
             continue
         state_list.append(states_arr)
@@ -552,5 +565,5 @@ def compute_channel_normalization_stats(
         "action_clamped_mask": [bool(x) for x in action_clamped.tolist()],
         "eps": float(eps),
         "action_mode": action_mode,
-        "num_frames": int(len(all_states)),
+        "num_frames": len(all_states),
     }

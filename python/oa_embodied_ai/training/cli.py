@@ -8,9 +8,10 @@ import hashlib
 import logging
 import math
 import sys
+from collections.abc import Sequence
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any
 
 import torch
 from torch.utils.data import DataLoader
@@ -23,7 +24,12 @@ from .dataset import (
     partition_episodes,
 )
 from .ema import ModelEMA
-from .evidence import build_model_card, execution_provenance, write_model_card, write_report
+from .evidence import (
+    build_model_card,
+    execution_provenance,
+    write_model_card,
+    write_report,
+)
 from .gate import TrainingBlockedError, verify_training_gate
 from .inputs import assert_unchanged, bound_snapshot, json_sha256
 from .model import ACTPolicy, build_optimizer_param_groups
@@ -43,7 +49,7 @@ def compute_file_sha256(filepath: Path) -> str:
 def train_act(
     dataset_path: Path,
     config: ACTConfig,
-    qa_report_path: Optional[Path] = None,
+    qa_report_path: Path | None = None,
     output_dir: Path = Path("outputs/c11_training"),
     smoke_test: bool = False,
     allow_synthetic_eval: bool = False,
@@ -51,7 +57,7 @@ def train_act(
     *,
     input_manifest_path=None,
     policy_path=None,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Execute ACT baseline training pipeline with mandatory pre-flight gate.
 
     Returns:
@@ -267,12 +273,12 @@ def _train_snapshot(
     train_l1_phys_val = 0.0
     val_loss_val = 0.0
     val_l1_phys_val = 0.0
-    initial_train_l1_norm: Optional[float] = None
-    initial_train_l1_phys: Optional[float] = None
+    initial_train_l1_norm: float | None = None
+    initial_train_l1_phys: float | None = None
     best_val_l1 = float("inf")
-    best_epoch: Optional[int] = None
-    best_state_dict: Optional[Dict[str, torch.Tensor]] = None
-    epoch_history: List[Dict[str, Any]] = []
+    best_epoch: int | None = None
+    best_state_dict: dict[str, torch.Tensor] | None = None
+    epoch_history: list[dict[str, Any]] = []
 
     for epoch in range(epochs):
         policy.train()
@@ -286,7 +292,8 @@ def _train_snapshot(
         steps = 0
 
         effective_kl_weight = (
-            config.kl_weight * min(1.0, float(epoch + 1) / float(config.kl_warmup_epochs))
+            config.kl_weight
+            * min(1.0, float(epoch + 1) / float(config.kl_warmup_epochs))
             if config.kl_warmup_epochs > 0
             else float(config.kl_weight)
         )
@@ -515,8 +522,8 @@ def _train_snapshot(
     (output_dir / "act_policy_last.pt.sha256").write_text(ckpt_sha256, encoding="utf-8")
     LOG.info("Saved checkpoint to %s (SHA-256: %s)", ckpt_path, ckpt_sha256)
 
-    best_ckpt_path: Optional[Path] = None
-    best_ckpt_sha256: Optional[str] = None
+    best_ckpt_path: Path | None = None
+    best_ckpt_sha256: str | None = None
     if config.save_best_checkpoint and best_state_dict is not None:
         best_ckpt_path = output_dir / "act_policy_best.pt"
         torch.save(
@@ -533,8 +540,8 @@ def _train_snapshot(
             best_ckpt_sha256, encoding="utf-8"
         )
 
-    ema_ckpt_path: Optional[Path] = None
-    ema_ckpt_sha256: Optional[str] = None
+    ema_ckpt_path: Path | None = None
+    ema_ckpt_sha256: str | None = None
     if ema is not None:
         ema_ckpt_path = output_dir / "act_policy_ema.pt"
         torch.save(
@@ -558,8 +565,12 @@ def _train_snapshot(
         else None
     )
     if robot_config_hash is None:
-        sidecars = sorted((dataset_path / "meta/openamrobot/episodes").glob("episode-*"))
+        sidecars = sorted(
+            (dataset_path / "meta/openamrobot/episodes").glob("episode-*")
+        )
         if sidecars:
+            from yaml import YAMLError
+
             from ..dataset_qa.strict_io import load_data
 
             try:
@@ -569,7 +580,14 @@ def _train_snapshot(
                     .get("provenance", {})
                     .get("robot_configuration_hash")
                 )
-            except Exception:
+            except (
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                AttributeError,
+                YAMLError,
+            ):
                 robot_config_hash = None
 
     offline_metrics_summary = {
@@ -637,7 +655,7 @@ def _train_snapshot(
     return summary
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for oa-c11-train."""
     parser = argparse.ArgumentParser(
         description="Deliverable C11: ACT Baseline Trainer"
@@ -734,8 +752,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except TrainingBlockedError as exc:
         LOG.error("TRAINING GATE ERROR (Exit 2): %s", exc.message)
         sys.exit(exc.exit_code)
-    except Exception as exc:
-        LOG.error("Training failed: %s", exc, exc_info=True)
+    except Exception:
+        LOG.exception("Training failed")
         sys.exit(1)
 
 

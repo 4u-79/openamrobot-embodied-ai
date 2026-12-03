@@ -12,11 +12,15 @@ import argparse
 import importlib.util
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any
 
 from oa_embodied_ai.training.config import ACTConfig, get_profile_config, load_config
-from oa_embodied_ai.training.dataset import find_episode_parquet_files, partition_episodes
+from oa_embodied_ai.training.dataset import (
+    find_episode_parquet_files,
+    partition_episodes,
+)
 from oa_embodied_ai.training.evidence import execution_provenance
 from oa_embodied_ai.training.gate import TrainingBlockedError, verify_training_gate
 from oa_embodied_ai.training.inputs import bound_snapshot, json_sha256
@@ -31,7 +35,7 @@ def run_benchmark_scaffold(
     output_dir: Path,
     allow_synthetic_eval: bool = False,
     dry_run_split: bool = False,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Run C10 gate + identical episode split and check optional LeRobot availability."""
     config.validate()
     dataset_path = Path(dataset_path).resolve()
@@ -65,11 +69,11 @@ def run_benchmark_scaffold(
     lerobot_installed = lerobot_spec is not None
     provenance = execution_provenance()
 
-    report: Dict[str, Any] = {
+    report: dict[str, Any] = {
         "benchmark_version": 1,
-        "status": "DRY_RUN_SPLIT" if dry_run_split else (
-            "READY" if lerobot_installed else "LEROBOT_NOT_INSTALLED"
-        ),
+        "status": "DRY_RUN_SPLIT"
+        if dry_run_split
+        else ("READY" if lerobot_installed else "LEROBOT_NOT_INSTALLED"),
         "acceptance_status": "NOT_VERIFIED_PHYSICAL",
         "production_acceptance": "NOT_VERIFIED",
         "dry_run_split": bool(dry_run_split),
@@ -131,7 +135,7 @@ def run_benchmark_scaffold(
     return report
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-path", type=Path, required=True)
     parser.add_argument("--input-manifest", type=Path, required=True)

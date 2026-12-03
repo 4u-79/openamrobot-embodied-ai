@@ -10,8 +10,9 @@ Resolves C10->C11 handoff findings:
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any
 
 import numpy as np
 import torch
@@ -25,7 +26,7 @@ LOG = logging.getLogger("oa-c11-offline-eval")
 def temporal_ensemble_predict(
     model: torch.nn.Module,
     state_sequence: np.ndarray,
-    images_sequence: Optional[torch.Tensor] = None,
+    images_sequence: torch.Tensor | None = None,
     chunk_size: int = 100,
     device: str = "cpu",
     ensemble_lambda: float = 0.01,
@@ -87,7 +88,7 @@ def temporal_ensemble_predict(
 def compute_chunk_discontinuity(
     model: torch.nn.Module,
     state_sequence: np.ndarray,
-    images_sequence: Optional[torch.Tensor] = None,
+    images_sequence: torch.Tensor | None = None,
     chunk_size: int = 100,
     device: str = "cpu",
 ) -> float:
@@ -97,7 +98,7 @@ def compute_chunk_discontinuity(
         return None
 
     model.eval()
-    discontinuities: List[float] = []
+    discontinuities: list[float] = []
 
     with torch.no_grad():
         for start_t in range(0, T - chunk_size * 2 + 1, chunk_size):
@@ -144,9 +145,9 @@ def compute_chunk_discontinuity(
 def compute_offline_metrics(
     gt_actions: np.ndarray,
     pred_actions: np.ndarray,
-    channel_names: Optional[Sequence[str]] = None,
+    channel_names: Sequence[str] | None = None,
     chunk_discontinuity: float = 0.0,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Compute per-channel and overall L1 / MAE and MSE metrics.
 
     Args:
@@ -173,7 +174,7 @@ def compute_offline_metrics(
     overall_mse = float(np.mean(error**2))
 
     num_channels = gt_actions.shape[-1]
-    per_channel: Dict[str, Dict[str, float]] = {}
+    per_channel: dict[str, dict[str, float]] = {}
 
     for ch in range(num_channels):
         ch_name = (
@@ -200,7 +201,7 @@ def segment_manipulation_phases(
     gripper_indices: Sequence[int],
     window: int = 3,
     delta_threshold: float = 0.05,
-) -> Optional[List[str]]:
+) -> list[str] | None:
     """Heuristically segment an episode into approach/grasp/transport/release phases.
 
     Uses sum(|gripper_i|) so mirrored L/R grippers (+0.7854 / -0.7854 open, 0.0 closed)
@@ -221,7 +222,7 @@ def segment_manipulation_phases(
         (int(r) for r in release_centers if r > first_grasp), T
     )
 
-    phases: List[str] = []
+    phases: list[str] = []
     for t in range(T):
         if any(abs(t - int(c)) <= window for c in grasp_centers):
             phases.append("grasp")
@@ -257,7 +258,7 @@ def compute_visual_sensitivity(
     *,
     device: str = "cpu",
     max_frames: int = 32,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Measure output sensitivity to visual perturbations (copycat detector).
 
     Uses model.predict_physical() when available and never passes images=None.
@@ -303,7 +304,7 @@ def compute_visual_sensitivity(
         clean_norm = float(torch.abs(pred_clean).sum().item()) + 1e-6
         ratio = float(torch.abs(pred_clean - pred_perturbed).sum().item() / clean_norm)
 
-        per_camera: Dict[str, float] = {}
+        per_camera: dict[str, float] = {}
         for cam_idx, key in enumerate(camera_keys):
             cam_perturbed = image_batch.clone()
             cam_perturbed[:, cam_idx] = perturbed[:, cam_idx]
@@ -330,15 +331,15 @@ def run_offline_eval(
     *,
     compute_visual_sensitivity_metric: bool = True,
     max_sensitivity_frames: int = 32,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Run offline evaluation over specified episode parquet files."""
     abs_err_sum = np.zeros(config.action_dim, dtype=np.float64)
     sq_err_sum = np.zeros(config.action_dim, dtype=np.float64)
     total_steps = 0
-    discontinuity_accum: List[float] = []
+    discontinuity_accum: list[float] = []
 
     phase_names = ("approach", "grasp", "transport", "release")
-    phase_stats: Dict[str, Dict[str, float]] = {
+    phase_stats: dict[str, dict[str, float]] = {
         p: {"frame_count": 0, "abs_err_sum": 0.0, "gripper_abs_err_sum": 0.0}
         for p in phase_names
     }
@@ -367,7 +368,7 @@ def run_offline_eval(
     jerk_abs_sum = 0.0
     jerk_elem_count = 0
 
-    sensitivity_samples: List[Tuple[np.ndarray, torch.Tensor]] = []
+    sensitivity_samples: list[tuple[np.ndarray, torch.Tensor]] = []
 
     for episode in episode_paths:
         dataset = MultiCameraACTDataset(dataset_path, [episode], config)
@@ -465,7 +466,10 @@ def run_offline_eval(
             jerk_abs_sum += float(np.sum(jerk))
             jerk_elem_count += int(jerk.size)
 
-        if compute_visual_sensitivity_metric and len(sensitivity_samples) < max_sensitivity_frames:
+        if (
+            compute_visual_sensitivity_metric
+            and len(sensitivity_samples) < max_sensitivity_frames
+        ):
             remaining = max_sensitivity_frames - len(sensitivity_samples)
             for idx in range(min(remaining, len(dataset))):
                 sensitivity_samples.append((state_seq[idx], dataset[idx]["images"]))
@@ -480,7 +484,7 @@ def run_offline_eval(
     overall_mse = float(np.sum(sq_err_sum) / (total_steps * config.action_dim))
 
     channel_names = config.channel_names
-    per_channel: Dict[str, Dict[str, float]] = {}
+    per_channel: dict[str, dict[str, float]] = {}
     for ch in range(config.action_dim):
         ch_name = (
             channel_names[ch]
@@ -492,7 +496,7 @@ def run_offline_eval(
             "mse": float(sq_err_sum[ch] / total_steps),
         }
 
-    phases_out: Optional[Dict[str, Dict[str, Any]]] = None
+    phases_out: dict[str, dict[str, Any]] | None = None
     if has_phases:
         phases_out = {}
         for p_name in phase_names:
@@ -519,7 +523,7 @@ def run_offline_eval(
         else None
     )
 
-    per_ch_violations: Optional[Dict[str, int]] = None
+    per_ch_violations: dict[str, int] | None = None
     if has_limits:
         per_ch_violations = {}
         for ch in range(config.action_dim):

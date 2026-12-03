@@ -133,7 +133,9 @@ def test_inference_session_from_checkpoint_sha256_verification(
     ckpt_path = Path(summary["checkpoint_path"])
     expected_sha = summary["checkpoint_sha256"]
 
-    session = ACTInferenceSession.from_checkpoint(ckpt_path, expected_sha256=expected_sha)
+    session = ACTInferenceSession.from_checkpoint(
+        ckpt_path, expected_sha256=expected_sha
+    )
     assert session.checkpoint_sha256 == expected_sha
 
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
@@ -186,16 +188,40 @@ def test_bounded_action_filter_governance_and_envelopes():
     assert res_ok.command_emitted is True
     assert res_ok.clamped_limits is True
     assert res_ok.rate_limited is True
-    assert np.allclose(res_ok.action, np.array([0.35, 0.2, 0.3, 0.15], dtype=np.float32))
+    assert np.allclose(
+        res_ok.action, np.array([0.35, 0.2, 0.3, 0.15], dtype=np.float32)
+    )
 
     # Rejects NaN, stale obs, FAULT/UNKNOWN/STOWED, and permit_motion=False -> holds last safe
     for kwargs, expected_code in [
-        ({"action": np.array([np.nan, 0.0, 0.0, 0.0]), "arm_status": "READY"}, "NONFINITE_OR_INVALID_ACTION"),
-        ({"action": res_ok.action, "observation_age_sec": 0.5, "arm_status": "READY"}, "OBSERVATION_STALE_OR_INVALID"),
-        ({"action": res_ok.action, "arm_status": "FAULT"}, "ARM_STATUS_NOT_ALLOWED:FAULT"),
-        ({"action": res_ok.action, "arm_status": "UNKNOWN"}, "ARM_STATUS_NOT_ALLOWED:UNKNOWN"),
-        ({"action": res_ok.action, "arm_status": "STOWED"}, "ARM_STATUS_NOT_ALLOWED:STOWED"),
-        ({"action": res_ok.action, "arm_status": "READY", "permit_motion": False}, "POLICY_MOTION_PERMIT_DENIED"),
+        (
+            {"action": np.array([np.nan, 0.0, 0.0, 0.0]), "arm_status": "READY"},
+            "NONFINITE_OR_INVALID_ACTION",
+        ),
+        (
+            {
+                "action": res_ok.action,
+                "observation_age_sec": 0.5,
+                "arm_status": "READY",
+            },
+            "OBSERVATION_STALE_OR_INVALID",
+        ),
+        (
+            {"action": res_ok.action, "arm_status": "FAULT"},
+            "ARM_STATUS_NOT_ALLOWED:FAULT",
+        ),
+        (
+            {"action": res_ok.action, "arm_status": "UNKNOWN"},
+            "ARM_STATUS_NOT_ALLOWED:UNKNOWN",
+        ),
+        (
+            {"action": res_ok.action, "arm_status": "STOWED"},
+            "ARM_STATUS_NOT_ALLOWED:STOWED",
+        ),
+        (
+            {"action": res_ok.action, "arm_status": "READY", "permit_motion": False},
+            "POLICY_MOTION_PERMIT_DENIED",
+        ),
     ]:
         blocked = guard.apply(**kwargs)
         assert blocked.command_emitted is False
@@ -258,20 +284,20 @@ def test_export_c11_policy_torchscript_parity_and_missing_onnx(
     assert manifest_json["production_acceptance"] == "NOT_VERIFIED"
     assert manifest_json["parity"]["passed"] is True
     assert manifest_json["parity"]["max_abs_diff"] <= 1e-5
-    assert (
-        manifest_json["torchscript_sha256"]
-        == file_sha256(export_dir / "act_policy_exported.pt")
+    assert manifest_json["torchscript_sha256"] == file_sha256(
+        export_dir / "act_policy_exported.pt"
     )
     assert manifest_json["latency_ms"]["p50_ms"] > 0.0
-    assert (
-        manifest_json["latency_ms"]["p50_amortized_ms_per_tick"]
-        == pytest.approx(manifest_json["latency_ms"]["p50_ms"] / 2.0)
+    assert manifest_json["latency_ms"]["p50_amortized_ms_per_tick"] == pytest.approx(
+        manifest_json["latency_ms"]["p50_ms"] / 2.0
     )
     assert (export_dir / "export_manifest.md").is_file()
 
     # Check TorchScript output matches session on real dataset sample
     session = ACTInferenceSession.from_checkpoint(ckpt_path)
-    ts_model = torch.jit.load(str(export_dir / "act_policy_exported.pt"), map_location="cpu")
+    ts_model = torch.jit.load(
+        str(export_dir / "act_policy_exported.pt"), map_location="cpu"
+    )
     ds = MultiCameraACTDataset(root, find_episode_parquet_files(root)[:1], tiny_config)
     try:
         sample = ds[0]

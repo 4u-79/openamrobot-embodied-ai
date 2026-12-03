@@ -11,7 +11,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-import torch.nn as nn
 from oa_embodied_ai.evaluation.cli import evaluate_c11
 from oa_embodied_ai.evaluation.offline_eval import (
     compute_visual_sensitivity,
@@ -19,9 +18,10 @@ from oa_embodied_ai.evaluation.offline_eval import (
     segment_manipulation_phases,
 )
 from oa_embodied_ai.training.cli import train_act
-from oa_embodied_ai.training.config import ACTConfig, load_config, save_config
+from oa_embodied_ai.training.config import load_config, save_config
 from oa_embodied_ai.training.dataset import find_episode_parquet_files
 from oa_embodied_ai.training.model import ACTPolicy, CVAETransformerActionHead
+from torch import nn
 
 
 def test_modular_action_head_and_legacy_remap(tiny_config):
@@ -87,9 +87,7 @@ def test_phase_segmented_offline_mae_and_no_gripper_none(synthetic_inputs, tiny_
         "transport",
         "release",
     }
-    total_phase_frames = sum(
-        v["frame_count"] for v in res_with_grip["phases"].values()
-    )
+    total_phase_frames = sum(v["frame_count"] for v in res_with_grip["phases"].values())
     assert total_phase_frames == 4
 
 
@@ -202,9 +200,7 @@ def test_auto_generated_model_card_and_mujoco_gym_config(
     assert eval_card["offline_metrics"]["safety_margins"] is not None
 
 
-def test_benchmark_upstream_lerobot_dry_run_and_missing_pkg(
-    synthetic_inputs, tmp_path
-):
+def test_benchmark_upstream_lerobot_dry_run_and_missing_pkg(synthetic_inputs, tmp_path):
     repo_root = Path(__file__).resolve().parents[2]
     script = repo_root / "python" / "tools" / "benchmark_upstream_lerobot.py"
     root, policy, manifest = synthetic_inputs

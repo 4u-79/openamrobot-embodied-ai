@@ -15,8 +15,8 @@ disabled by default (`policy_output_enabled=False`) pending RC2-P06/RC2-P07.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -30,10 +30,10 @@ class ActionGuardConfig:
     """Configuration for the deterministic software bounded action filter."""
 
     policy_output_enabled: bool = False
-    allowed_arm_statuses: Tuple[str, ...] = ("READY", "ACTIVE_SIM")
-    joint_lower_limits: Optional[Sequence[float]] = None
-    joint_upper_limits: Optional[Sequence[float]] = None
-    max_step_delta: Optional[float] = None
+    allowed_arm_statuses: tuple[str, ...] = ("READY", "ACTIVE_SIM")
+    joint_lower_limits: Sequence[float] | None = None
+    joint_upper_limits: Sequence[float] | None = None
+    max_step_delta: float | None = None
     max_observation_age_sec: float = 0.2
 
 
@@ -46,7 +46,7 @@ class FilteredActionResult:
     held_last_safe: bool
     clamped_limits: bool
     rate_limited: bool
-    reason_codes: List[str]
+    reason_codes: list[str]
     acceptance_status: str = ACCEPTANCE_STATUS
     software_guard_only: bool = SOFTWARE_GUARD_ONLY
 
@@ -54,12 +54,14 @@ class FilteredActionResult:
 class BoundedActionFilter:
     """Fail-closed software action envelope for C11 inference outputs."""
 
-    def __init__(self, action_dim: int, config: Optional[ActionGuardConfig] = None) -> None:
+    def __init__(
+        self, action_dim: int, config: ActionGuardConfig | None = None
+    ) -> None:
         if action_dim < 1:
             raise ValueError("action_dim must be positive")
         self.action_dim = int(action_dim)
         self.config = config or ActionGuardConfig()
-        self.last_safe_action: Optional[np.ndarray] = None
+        self.last_safe_action: np.ndarray | None = None
 
         self._lower = (
             np.asarray(self.config.joint_lower_limits, dtype=np.float64)
@@ -80,7 +82,7 @@ class BoundedActionFilter:
         """Clear stored last safe action."""
         self.last_safe_action = None
 
-    def _safe_hold_target(self, current_state: Optional[np.ndarray]) -> np.ndarray:
+    def _safe_hold_target(self, current_state: np.ndarray | None) -> np.ndarray:
         if self.last_safe_action is not None:
             return self.last_safe_action.copy()
         if current_state is not None:
@@ -93,13 +95,13 @@ class BoundedActionFilter:
         self,
         action: np.ndarray,
         *,
-        current_state: Optional[np.ndarray] = None,
+        current_state: np.ndarray | None = None,
         observation_age_sec: float = 0.0,
         arm_status: str = "UNKNOWN",
         permit_motion: bool = True,
     ) -> FilteredActionResult:
         """Validate, bound, and rate-limit a single predicted action step."""
-        reasons: List[str] = []
+        reasons: list[str] = []
 
         if not self.config.policy_output_enabled:
             reasons.append("POLICY_OUTPUT_DISABLED")
@@ -147,7 +149,7 @@ class BoundedActionFilter:
 
         rate_limited = False
         if self.config.max_step_delta is not None:
-            ref: Optional[np.ndarray] = None
+            ref: np.ndarray | None = None
             if self.last_safe_action is not None:
                 ref = self.last_safe_action.astype(np.float64)
             elif current_state is not None:

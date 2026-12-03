@@ -11,11 +11,11 @@ from __future__ import annotations
 import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any
 
 import yaml
 
-OPENAMROBOT_19DOF_CHANNELS: List[str] = [
+OPENAMROBOT_19DOF_CHANNELS: list[str] = [
     "base_linear_x",
     "base_linear_y",
     "base_angular_z",
@@ -37,14 +37,14 @@ OPENAMROBOT_19DOF_CHANNELS: List[str] = [
     "right_gripper",
 ]
 
-LEROBOT_16DOF_CHANNELS: List[str] = [
+LEROBOT_16DOF_CHANNELS: list[str] = [
     *[f"left_joint_{i}.pos" for i in range(1, 8)],
     "left_gripper.pos",
     *[f"right_joint_{i}.pos" for i in range(1, 8)],
     "right_gripper.pos",
 ]
 
-CANONICAL_CAMERA_KEYS: List[str] = [
+CANONICAL_CAMERA_KEYS: list[str] = [
     "observation.images.head",
     "observation.images.base",
     "observation.images.camera_wrist_left",
@@ -62,16 +62,16 @@ class ACTConfig:
     action_dim: int = 19
     chunk_size: int = 100
     fps: int = 30
-    channel_names: List[str] = field(
+    channel_names: list[str] = field(
         default_factory=lambda: list(OPENAMROBOT_19DOF_CHANNELS)
     )
-    camera_keys: List[str] = field(default_factory=lambda: list(CANONICAL_CAMERA_KEYS))
-    expected_camera_keys: List[str] = field(
+    camera_keys: list[str] = field(default_factory=lambda: list(CANONICAL_CAMERA_KEYS))
+    expected_camera_keys: list[str] = field(
         default_factory=lambda: list(CANONICAL_CAMERA_KEYS)
     )
     vision_backbone: str = "resnet18"
     spatial_tokens: bool = True
-    image_size: Tuple[int, int] = (224, 224)
+    image_size: tuple[int, int] = (224, 224)
     d_model: int = 256
     n_heads: int = 8
     enc_layers: int = 4
@@ -102,7 +102,7 @@ class ACTConfig:
     save_best_checkpoint: bool = True
     use_ema_for_best: bool = True
     control_hz: float = 30.0
-    chunk_duration_sec: Optional[float] = None
+    chunk_duration_sec: float | None = None
     min_motion_threshold: float = 0.0
     idle_frame_weight: float = 1.0
 
@@ -121,21 +121,21 @@ class ACTConfig:
     state_history_steps: int = 1
     state_noise_std: float = 0.0
     state_dropout_prob: float = 0.0
-    gripper_channel_indices: List[int] = field(default_factory=list)
+    gripper_channel_indices: list[int] = field(default_factory=list)
     gripper_loss_weight: float = 1.0
     action_mode: str = "absolute"
     jerk_loss_weight: float = 0.0
     fk_loss_weight: float = 0.0
     bimanual_coupling_weight: float = 0.0
-    left_arm_joint_indices: List[int] = field(default_factory=list)
-    right_arm_joint_indices: List[int] = field(default_factory=list)
-    kinematic_chain_spec: Optional[Dict[str, Any]] = None
+    left_arm_joint_indices: list[int] = field(default_factory=list)
+    right_arm_joint_indices: list[int] = field(default_factory=list)
+    kinematic_chain_spec: dict[str, Any] | None = None
 
     # v0.4: Modular action head & offline safety-margin diagnostics
     action_head: str = "cvae_transformer"
-    joint_lower_limits: Optional[List[float]] = None
-    joint_upper_limits: Optional[List[float]] = None
-    max_action_step_delta: Optional[float] = None
+    joint_lower_limits: list[float] | None = None
+    joint_upper_limits: list[float] | None = None
+    max_action_step_delta: float | None = None
 
     # v0.5: Edge runtime receding horizon, caching & latency compensation
     query_stride: int = 1
@@ -265,9 +265,10 @@ class ACTConfig:
             ):
                 raise ValueError("chunk_duration_sec must be a finite positive number")
             expected_dur = float(self.chunk_size) / float(self.control_hz)
-            if abs(expected_dur - float(self.chunk_duration_sec)) > (
-                1.0 / float(self.control_hz)
-            ) + 1e-9:
+            if (
+                abs(expected_dur - float(self.chunk_duration_sec))
+                > (1.0 / float(self.control_hz)) + 1e-9
+            ):
                 raise ValueError(
                     "chunk_size / control_hz differs from chunk_duration_sec by more than one control tick"
                 )
@@ -277,7 +278,9 @@ class ACTConfig:
             or not math.isfinite(self.min_motion_threshold)
             or self.min_motion_threshold < 0.0
         ):
-            raise ValueError("min_motion_threshold must be a finite non-negative number")
+            raise ValueError(
+                "min_motion_threshold must be a finite non-negative number"
+            )
         if (
             isinstance(self.idle_frame_weight, bool)
             or not isinstance(self.idle_frame_weight, (int, float))
@@ -331,7 +334,11 @@ class ACTConfig:
         ):
             raise ValueError("aug_crop_ratio must be in [0.0, 0.5)")
 
-        for prob_key in ("aug_random_erasing_prob", "view_dropout_prob", "state_dropout_prob"):
+        for prob_key in (
+            "aug_random_erasing_prob",
+            "view_dropout_prob",
+            "state_dropout_prob",
+        ):
             val = getattr(self, prob_key)
             if (
                 isinstance(val, bool)
@@ -357,7 +364,9 @@ class ACTConfig:
             indices = getattr(self, idx_key)
             if (
                 not isinstance(indices, list)
-                or any(type(i) is not int or not 0 <= i < self.action_dim for i in indices)
+                or any(
+                    type(i) is not int or not 0 <= i < self.action_dim for i in indices
+                )
                 or len(set(indices)) != len(indices)
             ):
                 raise ValueError(
@@ -369,24 +378,25 @@ class ACTConfig:
             raise ValueError("kinematic_chain_spec must be a dict or None")
 
         if self.action_head not in ("cvae_transformer", "flow_matching"):
-            raise ValueError("action_head must be 'cvae_transformer' or 'flow_matching'")
+            raise ValueError(
+                "action_head must be 'cvae_transformer' or 'flow_matching'"
+            )
 
         for lim_key in ("joint_lower_limits", "joint_upper_limits"):
             lim = getattr(self, lim_key)
-            if lim is not None:
-                if (
-                    not isinstance(lim, list)
-                    or len(lim) != self.action_dim
-                    or any(
-                        isinstance(v, bool)
-                        or not isinstance(v, (int, float))
-                        or not math.isfinite(v)
-                        for v in lim
-                    )
-                ):
-                    raise ValueError(
-                        f"{lim_key} must be None or a list of {self.action_dim} finite numbers"
-                    )
+            if lim is not None and (
+                not isinstance(lim, list)
+                or len(lim) != self.action_dim
+                or any(
+                    isinstance(v, bool)
+                    or not isinstance(v, (int, float))
+                    or not math.isfinite(v)
+                    for v in lim
+                )
+            ):
+                raise ValueError(
+                    f"{lim_key} must be None or a list of {self.action_dim} finite numbers"
+                )
         if (
             self.joint_lower_limits is not None
             and self.joint_upper_limits is not None
@@ -397,16 +407,17 @@ class ACTConfig:
                 )
             )
         ):
-            raise ValueError("joint_lower_limits must be <= joint_upper_limits elementwise")
+            raise ValueError(
+                "joint_lower_limits must be <= joint_upper_limits elementwise"
+            )
 
-        if self.max_action_step_delta is not None:
-            if (
-                isinstance(self.max_action_step_delta, bool)
-                or not isinstance(self.max_action_step_delta, (int, float))
-                or not math.isfinite(self.max_action_step_delta)
-                or self.max_action_step_delta <= 0.0
-            ):
-                raise ValueError("max_action_step_delta must be a finite positive number")
+        if self.max_action_step_delta is not None and (
+            isinstance(self.max_action_step_delta, bool)
+            or not isinstance(self.max_action_step_delta, (int, float))
+            or not math.isfinite(self.max_action_step_delta)
+            or self.max_action_step_delta <= 0.0
+        ):
+            raise ValueError("max_action_step_delta must be a finite positive number")
 
         if type(self.query_stride) is not int or self.query_stride < 1:
             raise ValueError("query_stride must be a positive integer")
@@ -425,7 +436,7 @@ class ACTConfig:
             )
         return self
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -453,7 +464,7 @@ def get_profile_config(profile_name: str) -> ACTConfig:
         )
 
 
-def load_config(path: Union[str, Path]) -> ACTConfig:
+def load_config(path: str | Path) -> ACTConfig:
     """Load ACT configuration from a YAML file."""
     path = Path(path)
     if not path.is_file():
@@ -461,7 +472,7 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
 
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise ValueError(f"Invalid YAML config at {path}: expected mapping")
+        raise ValueError(f"Invalid YAML config at {path}: expected mapping")  # noqa: TRY004
 
     # If nested under 'model', 'training', etc.
     if "model" in data:
@@ -583,7 +594,7 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
     return cfg.validate()
 
 
-def save_config(config: ACTConfig, path: Union[str, Path]) -> None:
+def save_config(config: ACTConfig, path: str | Path) -> None:
     """Save ACT configuration to a YAML file."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

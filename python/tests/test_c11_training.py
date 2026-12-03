@@ -145,12 +145,14 @@ def test_missing_camera_cannot_be_replaced_by_zero_images(
 def test_missing_or_corrupt_decode_cannot_be_hidden(synthetic_inputs, tiny_config):
     root, _, _ = synthetic_inputs
     dataset = MultiCameraACTDataset(root, find_episode_parquet_files(root), tiny_config)
-    with patch(
-        "oa_embodied_ai.training.dataset.extract_video_frame",
-        side_effect=ValueError("decoder failed"),
+    with (
+        patch(
+            "oa_embodied_ai.training.dataset.extract_video_frame",
+            side_effect=ValueError("decoder failed"),
+        ),
+        pytest.raises(ValueError, match="decoder failed"),
     ):
-        with pytest.raises(ValueError, match="decoder failed"):
-            dataset[0]
+        dataset[0]
     with pytest.raises(ValueError, match="requires image"):
         MultiCameraACTDataset(
             root, find_episode_parquet_files(root), tiny_config, load_images=False
@@ -480,10 +482,16 @@ def test_normalization_clamps_constant_channels_and_trains_finitely(tiny_config)
         stats["action_std"],
     )
     s_t = torch.from_numpy(states[:2])
-    a_t = torch.from_numpy(actions[:2]).unsqueeze(1).expand(-1, tiny_config.chunk_size, -1)
+    a_t = (
+        torch.from_numpy(actions[:2])
+        .unsqueeze(1)
+        .expand(-1, tiny_config.chunk_size, -1)
+    )
     imgs = torch.randn(2, len(tiny_config.camera_keys), 3, 32, 32)
     pred, mu, log_var = model(s_t, imgs, a_t)
-    loss_dict = model.compute_loss(pred, model.encode_target_actions(a_t, s_t), mu, log_var)
+    loss_dict = model.compute_loss(
+        pred, model.encode_target_actions(a_t, s_t), mu, log_var
+    )
     assert torch.isfinite(loss_dict["loss"])
     loss_dict["loss"].backward()
     assert all(
@@ -528,7 +536,8 @@ def test_is_pad_extreme_perturbation_invariance(tiny_config):
 
     assert torch.allclose(loss_a, loss_b, atol=1e-5)
     assert all(
-        torch.allclose(ga, gb, atol=1e-5) for ga, gb in zip(grads_a, grads_b, strict=True)
+        torch.allclose(ga, gb, atol=1e-5)
+        for ga, gb in zip(grads_a, grads_b, strict=True)
     )
 
 
