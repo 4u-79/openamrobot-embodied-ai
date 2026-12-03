@@ -106,6 +106,31 @@ class ACTConfig:
     min_motion_threshold: float = 0.0
     idle_frame_weight: float = 1.0
 
+    # v0.3: Robotics-specific perception, kinematics & anti-overfitting
+    pretrained_backbone: bool = False
+    backbone_lr_scale: float = 0.1
+    freeze_backbone_bn: bool = True
+    image_imagenet_norm: bool = True
+    aug_photometric: bool = False
+    aug_brightness: float = 0.2
+    aug_contrast: float = 0.2
+    aug_saturation: float = 0.2
+    aug_crop_ratio: float = 0.0
+    aug_random_erasing_prob: float = 0.0
+    view_dropout_prob: float = 0.0
+    state_history_steps: int = 1
+    state_noise_std: float = 0.0
+    state_dropout_prob: float = 0.0
+    gripper_channel_indices: List[int] = field(default_factory=list)
+    gripper_loss_weight: float = 1.0
+    action_mode: str = "absolute"
+    jerk_loss_weight: float = 0.0
+    fk_loss_weight: float = 0.0
+    bimanual_coupling_weight: float = 0.0
+    left_arm_joint_indices: List[int] = field(default_factory=list)
+    right_arm_joint_indices: List[int] = field(default_factory=list)
+    kinematic_chain_spec: Optional[Dict[str, Any]] = None
+
     def __post_init__(self) -> None:
         self.image_size = tuple(self.image_size)
 
@@ -249,6 +274,88 @@ class ACTConfig:
             or not 0.0 < self.idle_frame_weight <= 1.0
         ):
             raise ValueError("idle_frame_weight must be in (0.0, 1.0]")
+
+        for bkey in (
+            "pretrained_backbone",
+            "freeze_backbone_bn",
+            "image_imagenet_norm",
+            "aug_photometric",
+        ):
+            if type(getattr(self, bkey)) is not bool:
+                raise ValueError(f"{bkey} must be a boolean")
+
+        for pkey in ("backbone_lr_scale", "gripper_loss_weight"):
+            val = getattr(self, pkey)
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val <= 0.0
+            ):
+                raise ValueError(f"{pkey} must be a finite positive number")
+
+        for nnkey in (
+            "aug_brightness",
+            "aug_contrast",
+            "aug_saturation",
+            "state_noise_std",
+            "jerk_loss_weight",
+            "fk_loss_weight",
+            "bimanual_coupling_weight",
+        ):
+            val = getattr(self, nnkey)
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val < 0.0
+            ):
+                raise ValueError(f"{nnkey} must be a finite non-negative number")
+
+        if (
+            isinstance(self.aug_crop_ratio, bool)
+            or not isinstance(self.aug_crop_ratio, (int, float))
+            or not math.isfinite(self.aug_crop_ratio)
+            or not 0.0 <= self.aug_crop_ratio < 0.5
+        ):
+            raise ValueError("aug_crop_ratio must be in [0.0, 0.5)")
+
+        for prob_key in ("aug_random_erasing_prob", "view_dropout_prob", "state_dropout_prob"):
+            val = getattr(self, prob_key)
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or not 0.0 <= val < 1.0
+            ):
+                raise ValueError(f"{prob_key} must be in [0.0, 1.0)")
+
+        if type(self.state_history_steps) is not int or self.state_history_steps < 1:
+            raise ValueError("state_history_steps must be a positive integer")
+
+        if self.action_mode not in ("absolute", "delta"):
+            raise ValueError("action_mode must be 'absolute' or 'delta'")
+        if self.action_mode == "delta" and self.state_dim != self.action_dim:
+            raise ValueError("action_mode='delta' requires state_dim == action_dim")
+
+        for idx_key in (
+            "gripper_channel_indices",
+            "left_arm_joint_indices",
+            "right_arm_joint_indices",
+        ):
+            indices = getattr(self, idx_key)
+            if (
+                not isinstance(indices, list)
+                or any(type(i) is not int or not 0 <= i < self.action_dim for i in indices)
+                or len(set(indices)) != len(indices)
+            ):
+                raise ValueError(
+                    f"{idx_key} must contain unique integers in [0, {self.action_dim})"
+                )
+        if self.kinematic_chain_spec is not None and not isinstance(
+            self.kinematic_chain_spec, dict
+        ):
+            raise ValueError("kinematic_chain_spec must be a dict or None")
         return self
 
     def to_dict(self) -> Dict[str, Any]:
@@ -311,7 +418,12 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
         cfg.latent_dim = m.get("latent_dim", cfg.latent_dim)
         cfg.dropout = m.get("dropout", cfg.dropout)
         cfg.vision_backbone = m.get("vision_backbone", cfg.vision_backbone)
+        cfg.pretrained_backbone = m.get("pretrained_backbone", cfg.pretrained_backbone)
+        cfg.freeze_backbone_bn = m.get("freeze_backbone_bn", cfg.freeze_backbone_bn)
+        cfg.image_imagenet_norm = m.get("image_imagenet_norm", cfg.image_imagenet_norm)
         cfg.spatial_tokens = m.get("spatial_tokens", cfg.spatial_tokens)
+        cfg.state_history_steps = m.get("state_history_steps", cfg.state_history_steps)
+        cfg.action_mode = m.get("action_mode", cfg.action_mode)
         cfg.image_size = tuple(m.get("image_size", cfg.image_size))
         if "camera_keys" in m:
             cfg.camera_keys = list(m["camera_keys"])
@@ -320,11 +432,26 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
             cfg.expected_camera_keys = list(m["expected_camera_keys"])
         if "channel_names" in m:
             cfg.channel_names = list(m["channel_names"])
+        if "gripper_channel_indices" in m:
+            cfg.gripper_channel_indices = list(m["gripper_channel_indices"])
+        if "left_arm_joint_indices" in m:
+            cfg.left_arm_joint_indices = list(m["left_arm_joint_indices"])
+        if "right_arm_joint_indices" in m:
+            cfg.right_arm_joint_indices = list(m["right_arm_joint_indices"])
+        if "kinematic_chain_spec" in m:
+            cfg.kinematic_chain_spec = m["kinematic_chain_spec"]
         cfg.batch_size = t.get("batch_size", cfg.batch_size)
         cfg.lr = t.get("lr", cfg.lr)
+        cfg.backbone_lr_scale = t.get("backbone_lr_scale", cfg.backbone_lr_scale)
         cfg.weight_decay = t.get("weight_decay", cfg.weight_decay)
         cfg.kl_weight = t.get("kl_weight", l.get("kl_weight", cfg.kl_weight))
         cfg.l1_weight = l.get("l1_weight", cfg.l1_weight)
+        cfg.gripper_loss_weight = l.get("gripper_loss_weight", cfg.gripper_loss_weight)
+        cfg.jerk_loss_weight = l.get("jerk_loss_weight", cfg.jerk_loss_weight)
+        cfg.fk_loss_weight = l.get("fk_loss_weight", cfg.fk_loss_weight)
+        cfg.bimanual_coupling_weight = l.get(
+            "bimanual_coupling_weight", cfg.bimanual_coupling_weight
+        )
         cfg.epochs = t.get("epochs", cfg.epochs)
         cfg.eval_split = t.get("eval_split", cfg.eval_split)
         cfg.seed = t.get("seed", cfg.seed)
@@ -346,6 +473,17 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
             "min_motion_threshold", cfg.min_motion_threshold
         )
         cfg.idle_frame_weight = t.get("idle_frame_weight", cfg.idle_frame_weight)
+        cfg.aug_photometric = t.get("aug_photometric", cfg.aug_photometric)
+        cfg.aug_brightness = t.get("aug_brightness", cfg.aug_brightness)
+        cfg.aug_contrast = t.get("aug_contrast", cfg.aug_contrast)
+        cfg.aug_saturation = t.get("aug_saturation", cfg.aug_saturation)
+        cfg.aug_crop_ratio = t.get("aug_crop_ratio", cfg.aug_crop_ratio)
+        cfg.aug_random_erasing_prob = t.get(
+            "aug_random_erasing_prob", cfg.aug_random_erasing_prob
+        )
+        cfg.view_dropout_prob = t.get("view_dropout_prob", cfg.view_dropout_prob)
+        cfg.state_noise_std = t.get("state_noise_std", cfg.state_noise_std)
+        cfg.state_dropout_prob = t.get("state_dropout_prob", cfg.state_dropout_prob)
         return cfg.validate()
 
     # Flat dict format
@@ -383,15 +521,25 @@ def save_config(config: ACTConfig, path: Union[str, Path]) -> None:
             "latent_dim": config.latent_dim,
             "dropout": config.dropout,
             "vision_backbone": config.vision_backbone,
+            "pretrained_backbone": config.pretrained_backbone,
+            "freeze_backbone_bn": config.freeze_backbone_bn,
+            "image_imagenet_norm": config.image_imagenet_norm,
             "spatial_tokens": config.spatial_tokens,
+            "state_history_steps": config.state_history_steps,
+            "action_mode": config.action_mode,
             "image_size": list(config.image_size),
             "camera_keys": config.camera_keys,
             "expected_camera_keys": config.expected_camera_keys,
             "channel_names": config.channel_names,
+            "gripper_channel_indices": config.gripper_channel_indices,
+            "left_arm_joint_indices": config.left_arm_joint_indices,
+            "right_arm_joint_indices": config.right_arm_joint_indices,
+            "kinematic_chain_spec": config.kinematic_chain_spec,
         },
         "training": {
             "batch_size": config.batch_size,
             "lr": config.lr,
+            "backbone_lr_scale": config.backbone_lr_scale,
             "weight_decay": config.weight_decay,
             "kl_weight": config.kl_weight,
             "epochs": config.epochs,
@@ -411,11 +559,24 @@ def save_config(config: ACTConfig, path: Union[str, Path]) -> None:
             "use_ema_for_best": config.use_ema_for_best,
             "min_motion_threshold": config.min_motion_threshold,
             "idle_frame_weight": config.idle_frame_weight,
+            "aug_photometric": config.aug_photometric,
+            "aug_brightness": config.aug_brightness,
+            "aug_contrast": config.aug_contrast,
+            "aug_saturation": config.aug_saturation,
+            "aug_crop_ratio": config.aug_crop_ratio,
+            "aug_random_erasing_prob": config.aug_random_erasing_prob,
+            "view_dropout_prob": config.view_dropout_prob,
+            "state_noise_std": config.state_noise_std,
+            "state_dropout_prob": config.state_dropout_prob,
         },
         "loss": {
             "type": "l1_plus_kl",
             "l1_weight": config.l1_weight,
             "kl_weight": config.kl_weight,
+            "gripper_loss_weight": config.gripper_loss_weight,
+            "jerk_loss_weight": config.jerk_loss_weight,
+            "fk_loss_weight": config.fk_loss_weight,
+            "bimanual_coupling_weight": config.bimanual_coupling_weight,
         },
     }
     path.write_text(yaml.dump(d, sort_keys=False), encoding="utf-8")

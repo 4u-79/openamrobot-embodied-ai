@@ -46,12 +46,30 @@ class ImagePreprocessor:
     ) -> None:
         self.image_size = image_size
         self.normalize = normalize
-        transform_list: List[Any] = [
-            T.Resize(image_size, antialias=True),
-        ]
-        if normalize:
-            transform_list.append(T.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD))
+        self.resize_transform = T.Resize(image_size, antialias=True)
+        self.norm_transform = (
+            T.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD) if normalize else None
+        )
+        transform_list: List[Any] = [self.resize_transform]
+        if self.norm_transform is not None:
+            transform_list.append(self.norm_transform)
         self.transform = T.Compose(transform_list)
+
+    def to_float_resized(self, img_tensor: torch.Tensor) -> torch.Tensor:
+        """Resize tensor and scale to [0, 1] float without ImageNet normalization."""
+        if img_tensor.dtype == torch.uint8:
+            img_tensor = img_tensor.float() / 255.0
+        elif img_tensor.max() > 1.0:
+            img_tensor = img_tensor.float() / 255.0
+        else:
+            img_tensor = img_tensor.float()
+        return self.resize_transform(img_tensor)
+
+    def apply_imagenet_norm(self, img_tensor: torch.Tensor) -> torch.Tensor:
+        """Apply ImageNet normalization if configured."""
+        if self.norm_transform is None:
+            return img_tensor
+        return self.norm_transform(img_tensor)
 
     def __call__(self, img_tensor: torch.Tensor) -> torch.Tensor:
         """Process tensor.
@@ -62,12 +80,8 @@ class ImagePreprocessor:
         Returns:
             Processed tensor of shape (..., C, *image_size).
         """
-        if img_tensor.dtype == torch.uint8:
-            img_tensor = img_tensor.float() / 255.0
-        elif img_tensor.max() > 1.0:
-            img_tensor = img_tensor / 255.0
-
-        return self.transform(img_tensor)
+        out = self.to_float_resized(img_tensor)
+        return self.apply_imagenet_norm(out)
 
 
 @dataclass(frozen=True)
@@ -250,6 +264,26 @@ def _video_binding(root, info, episode, key):
     return path, positions
 
 
+def build_state_history_sequence(
+    states_raw: np.ndarray, state_history_steps: int
+) -> np.ndarray:
+    """Assemble [s_{t-H+1}, ..., s_t] with episode-start clamping for an episode."""
+    if state_history_steps < 1:
+        raise ValueError("state_history_steps must be >= 1")
+    states_arr = np.asarray(states_raw, dtype=np.float32)
+    if state_history_steps == 1:
+        return states_arr
+    T = len(states_arr)
+    out = np.empty((T, state_history_steps * states_arr.shape[1]), dtype=np.float32)
+    for t in range(T):
+        slices = [
+            states_arr[max(0, t - offset)]
+            for offset in range(state_history_steps - 1, -1, -1)
+        ]
+        out[t] = np.concatenate(slices, axis=0)
+    return out
+
+
 class MultiCameraACTDataset(Dataset):
     """Native per-episode vectors plus four required video segments.
 
@@ -262,7 +296,9 @@ class MultiCameraACTDataset(Dataset):
         episode_paths,
         config,
         load_images=True,
-        normalize_images=True,
+        normalize_images: Optional[bool] = None,
+        is_train: bool = False,
+        aug_seed: Optional[int] = None,
     ):
         config.validate()
         import cv2  # noqa: F401 - require the actual training decoder before model startup
@@ -274,7 +310,23 @@ class MultiCameraACTDataset(Dataset):
         self.config = config
         self.chunk_size = config.chunk_size
         self.camera_keys = list(config.camera_keys)
-        self.preprocessor = ImagePreprocessor(config.image_size, normalize_images)
+        self.is_train = bool(is_train)
+        use_norm = (
+            bool(config.image_imagenet_norm)
+            if normalize_images is None
+            else bool(normalize_images)
+        )
+        self.preprocessor = ImagePreprocessor(config.image_size, use_norm)
+        self.augmenter = None
+        if self.is_train and (
+            config.aug_photometric
+            or config.aug_crop_ratio > 0.0
+            or config.aug_random_erasing_prob > 0.0
+            or config.view_dropout_prob > 0.0
+        ):
+            from .augment import AsymmetrySafeAugmenter
+
+            self.augmenter = AsymmetrySafeAugmenter(config, seed=aug_seed)
         self.samples = []
         self.episodes_data: List[Dict[str, Any]] = []
         self._load_dataset_index()
@@ -363,12 +415,16 @@ class MultiCameraACTDataset(Dataset):
                     "actions": actions,
                 }
             )
+            state_hist = build_state_history_sequence(
+                states, self.config.state_history_steps
+            )
             for t in range(len(rows)):
                 self.samples.append(
                     dict(
                         episode_index=index,
                         time_step=t,
-                        state=states[t],
+                        state=state_hist[t],
+                        state_current=states[t],
                         act_raw=actions,
                         video_map=videos,
                     )
@@ -391,22 +447,30 @@ class MultiCameraACTDataset(Dataset):
             and count > 0
         ):
             if self.config.state_dim == self.config.action_dim:
-                ref = sample["state"][None, :]
+                ref = sample["state_current"][None, :]
             else:
                 ref = chunk[0:1]
             motion = float(np.max(np.abs(chunk[:count] - ref)))
             if motion < self.config.min_motion_threshold:
                 sample_weight = float(self.config.idle_frame_weight)
-        images = []
+        raw_resized = []
         for key in self.camera_keys:
             path, positions = sample["video_map"][key]
             frame = extract_video_frame(path, positions[t])
-            images.append(
-                self.preprocessor(torch.from_numpy(frame.transpose(2, 0, 1).copy()))
+            raw_resized.append(
+                self.preprocessor.to_float_resized(
+                    torch.from_numpy(frame.transpose(2, 0, 1).copy())
+                )
             )
+        stacked = torch.stack(raw_resized)
+        if self.augmenter is not None:
+            stacked = self.augmenter(stacked)
+        images = torch.stack(
+            [self.preprocessor.apply_imagenet_norm(img) for img in stacked]
+        )
         return {
             "state": torch.from_numpy(sample["state"]),
-            "images": torch.stack(images),
+            "images": images,
             "actions": torch.from_numpy(chunk),
             "action_mask": mask,
             "sample_weight": torch.tensor(sample_weight, dtype=torch.float32),

@@ -26,7 +26,7 @@ from .ema import ModelEMA
 from .evidence import execution_provenance, write_report
 from .gate import TrainingBlockedError, verify_training_gate
 from .inputs import assert_unchanged, bound_snapshot, json_sha256
-from .model import ACTPolicy
+from .model import ACTPolicy, build_optimizer_param_groups
 
 LOG = logging.getLogger("oa-c11-train")
 
@@ -199,19 +199,22 @@ def _train_snapshot(
         episode_paths=train_eps,
         config=config,
         load_images=True,
-        normalize_images=True,
+        normalize_images=config.image_imagenet_norm,
+        is_train=True,
+        aug_seed=config.seed,
     )
     val_dataset = MultiCameraACTDataset(
         dataset_path=dataset_path,
         episode_paths=val_eps,
         config=config,
         load_images=True,
-        normalize_images=True,
+        normalize_images=config.image_imagenet_norm,
+        is_train=False,
     )
     norm_stats_raw = compute_channel_normalization_stats(
         train_dataset,
         eps=config.norm_eps,
-        action_mode="absolute",
+        action_mode=config.action_mode,
         chunk_size=config.chunk_size,
     )
     norm_stats_serializable = {
@@ -222,6 +225,7 @@ def _train_snapshot(
         "state_clamped_mask": list(norm_stats_raw["state_clamped_mask"]),
         "action_clamped_mask": list(norm_stats_raw["action_clamped_mask"]),
         "eps": float(norm_stats_raw["eps"]),
+        "action_mode": str(norm_stats_raw["action_mode"]),
         "num_frames": int(norm_stats_raw["num_frames"]),
         "normalize_inputs": bool(config.normalize_inputs),
         "normalize_actions": bool(config.normalize_actions),
@@ -231,7 +235,7 @@ def _train_snapshot(
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
-    # 4. Instantiate ACT Policy, LR scheduler & EMA
+    # 4. Instantiate ACT Policy, differential-LR optimizer, LR scheduler & EMA
     policy = ACTPolicy(config).to(device)
     policy.set_normalization_stats(
         norm_stats_raw["state_mean"],
@@ -240,7 +244,9 @@ def _train_snapshot(
         norm_stats_raw["action_std"],
     )
     optimizer = torch.optim.AdamW(
-        policy.parameters(), lr=config.lr, weight_decay=config.weight_decay
+        build_optimizer_param_groups(policy, config),
+        lr=config.lr,
+        weight_decay=config.weight_decay,
     )
 
     epochs = 2 if smoke_test else config.epochs
@@ -273,6 +279,9 @@ def _train_snapshot(
         epoch_loss = 0.0
         epoch_l1_norm = 0.0
         epoch_l1_phys = 0.0
+        epoch_jerk = 0.0
+        epoch_fk = 0.0
+        epoch_bimanual = 0.0
         epoch_grad_norm = 0.0
         steps = 0
 
@@ -303,6 +312,8 @@ def _train_snapshot(
                 l1_weight=config.l1_weight,
                 kl_weight=effective_kl_weight,
                 sample_weights=sample_weights,
+                state=states,
+                raw_target_actions=actions,
             )
             loss = loss_dict["loss"]
             if not torch.isfinite(loss):
@@ -323,19 +334,20 @@ def _train_snapshot(
 
             with torch.no_grad():
                 pred_phys = policy.to_physical_actions(pred_actions_norm, states)
-                phys_l1 = policy.compute_loss(
-                    pred_actions=pred_phys,
-                    target_actions=actions,
-                    mu=None,
-                    log_var=None,
-                    action_mask=masks,
-                    l1_weight=1.0,
-                    kl_weight=0.0,
-                )["l1_loss"].item()
+                mask_exp = masks.unsqueeze(-1).to(pred_phys.dtype)
+                phys_denom = mask_exp.sum() * actions.shape[-1]
+                phys_l1 = (
+                    (torch.abs(pred_phys - actions) * mask_exp).sum() / phys_denom
+                    if float(phys_denom) > 0.0
+                    else torch.tensor(0.0, device=device)
+                ).item()
 
             epoch_loss += float(loss.item())
             epoch_l1_norm += float(loss_dict["l1_loss"].item())
             epoch_l1_phys += float(phys_l1)
+            epoch_jerk += float(loss_dict["jerk_loss"].item())
+            epoch_fk += float(loss_dict["fk_loss"].item())
+            epoch_bimanual += float(loss_dict["bimanual_loss"].item())
             epoch_grad_norm += float(grad_norm)
             steps += 1
 
@@ -345,8 +357,12 @@ def _train_snapshot(
         train_loss_val = epoch_loss / max(1, steps)
         train_l1_norm_val = epoch_l1_norm / max(1, steps)
         train_l1_phys_val = epoch_l1_phys / max(1, steps)
+        train_jerk_val = epoch_jerk / max(1, steps)
+        train_fk_val = epoch_fk / max(1, steps)
+        train_bimanual_val = epoch_bimanual / max(1, steps)
         mean_grad_norm = epoch_grad_norm / max(1, steps)
-        effective_lr = float(optimizer.param_groups[0]["lr"])
+        effective_lr = float(optimizer.param_groups[-1]["lr"])
+        backbone_lr = float(optimizer.param_groups[0]["lr"])
         if initial_train_l1_norm is None:
             initial_train_l1_norm = train_l1_norm_val
             initial_train_l1_phys = train_l1_phys_val
@@ -391,17 +407,17 @@ def _train_snapshot(
                         action_mask=masks,
                         l1_weight=config.l1_weight,
                         kl_weight=effective_kl_weight,
+                        state=states,
+                        raw_target_actions=actions,
                     )
                     pred_phys = policy.to_physical_actions(pred_actions_norm, states)
-                    phys_l1 = policy.compute_loss(
-                        pred_actions=pred_phys,
-                        target_actions=actions,
-                        mu=None,
-                        log_var=None,
-                        action_mask=masks,
-                        l1_weight=1.0,
-                        kl_weight=0.0,
-                    )["l1_loss"].item()
+                    mask_exp = masks.unsqueeze(-1).to(pred_phys.dtype)
+                    phys_denom = mask_exp.sum() * actions.shape[-1]
+                    phys_l1 = (
+                        (torch.abs(pred_phys - actions) * mask_exp).sum() / phys_denom
+                        if float(phys_denom) > 0.0
+                        else torch.tensor(0.0, device=device)
+                    ).item()
                     val_epoch_loss += float(loss_dict["loss"].item())
                     val_epoch_phys_l1 += float(phys_l1)
                     val_steps += 1
@@ -430,9 +446,13 @@ def _train_snapshot(
                 "train_loss": train_loss_val,
                 "train_l1_norm": train_l1_norm_val,
                 "train_l1_physical": train_l1_phys_val,
+                "train_jerk_loss": train_jerk_val,
+                "train_fk_loss": train_fk_val,
+                "train_bimanual_loss": train_bimanual_val,
                 "val_loss": val_loss_val,
                 "val_l1_physical": val_l1_phys_val,
                 "effective_lr": effective_lr,
+                "backbone_lr": backbone_lr,
                 "effective_kl_weight": effective_kl_weight,
                 "grad_norm": mean_grad_norm,
             }

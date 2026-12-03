@@ -17,7 +17,7 @@ import numpy as np
 import torch
 
 from ..training.config import ACTConfig
-from ..training.dataset import MultiCameraACTDataset
+from ..training.dataset import MultiCameraACTDataset, build_state_history_sequence
 
 LOG = logging.getLogger("oa-c11-offline-eval")
 
@@ -203,7 +203,8 @@ def run_offline_eval(
 
     for episode in episode_paths:
         dataset = MultiCameraACTDataset(dataset_path, [episode], config)
-        state_raw = np.stack([sample["state"] for sample in dataset.samples])
+        raw_states = dataset.episodes_data[0]["states"]
+        state_seq = build_state_history_sequence(raw_states, config.state_history_steps)
         act_raw = dataset.samples[0]["act_raw"]
 
         # Decode only the requested frames, keeping image memory bounded.
@@ -219,7 +220,7 @@ def run_offline_eval(
         images = EpisodeImages()
         pred_ensembled = temporal_ensemble_predict(
             model=model,
-            state_sequence=state_raw,
+            state_sequence=state_seq,
             images_sequence=images,
             chunk_size=config.chunk_size,
             device=device,
@@ -227,7 +228,7 @@ def run_offline_eval(
         )
         disc = compute_chunk_discontinuity(
             model=model,
-            state_sequence=state_raw,
+            state_sequence=state_seq,
             images_sequence=images,
             chunk_size=config.chunk_size,
             device=device,
