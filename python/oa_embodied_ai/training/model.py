@@ -144,7 +144,7 @@ class CVAEEncoder(nn.Module):
             norm_first=True,
         )
         self.transformer_encoder = nn.TransformerEncoder(
-            encoder_layer, num_layers=enc_layers
+            encoder_layer, num_layers=enc_layers, enable_nested_tensor=False
         )
 
         self.to_mu = nn.Linear(d_model, latent_dim)
@@ -163,6 +163,8 @@ class CVAEEncoder(nn.Module):
             (mu, log_var): both of shape (B, latent_dim)
         """
         B = state.shape[0]
+        if action_mask is not None:
+            actions = actions * action_mask.unsqueeze(-1).to(actions.dtype)
         cls_tokens = self.cls_token.expand(B, -1, -1)  # (B, 1, d_model)
         state_tokens = self.state_proj(state).unsqueeze(1)  # (B, 1, d_model)
         action_tokens = self.action_proj(actions)  # (B, K, d_model)
@@ -290,6 +292,96 @@ class ACTPolicy(nn.Module):
             dropout=config.dropout,
         )
 
+        # Registered per-channel normalization buffers (identity until stats are set)
+        self.register_buffer("state_mean", torch.zeros(config.state_dim, dtype=torch.float32))
+        self.register_buffer("state_std", torch.ones(config.state_dim, dtype=torch.float32))
+        self.register_buffer("action_mean", torch.zeros(config.action_dim, dtype=torch.float32))
+        self.register_buffer("action_std", torch.ones(config.action_dim, dtype=torch.float32))
+        self.register_buffer("has_norm_stats", torch.tensor(False, dtype=torch.bool))
+
+    def set_normalization_stats(
+        self,
+        state_mean: torch.Tensor | Any,
+        state_std: torch.Tensor | Any,
+        action_mean: torch.Tensor | Any,
+        action_std: torch.Tensor | Any,
+    ) -> None:
+        """Store per-channel normalization statistics inside registered buffers."""
+        s_mean = torch.as_tensor(state_mean, dtype=torch.float32, device=self.state_mean.device)
+        s_std = torch.as_tensor(state_std, dtype=torch.float32, device=self.state_std.device)
+        a_mean = torch.as_tensor(action_mean, dtype=torch.float32, device=self.action_mean.device)
+        a_std = torch.as_tensor(action_std, dtype=torch.float32, device=self.action_std.device)
+
+        if s_mean.shape != (self.state_dim,) or s_std.shape != (self.state_dim,):
+            raise ValueError("State normalization stats shape mismatch")
+        if a_mean.shape != (self.action_dim,) or a_std.shape != (self.action_dim,):
+            raise ValueError("Action normalization stats shape mismatch")
+        if not (
+            torch.isfinite(s_mean).all()
+            and torch.isfinite(s_std).all()
+            and torch.isfinite(a_mean).all()
+            and torch.isfinite(a_std).all()
+        ):
+            raise ValueError("Normalization stats must be finite")
+        if (s_std <= 0).any() or (a_std <= 0).any():
+            raise ValueError("Normalization standard deviations must be positive")
+
+        if self.config.normalize_inputs:
+            self.state_mean.copy_(s_mean)
+            self.state_std.copy_(s_std)
+        else:
+            self.state_mean.zero_()
+            self.state_std.fill_(1.0)
+
+        if self.config.normalize_actions:
+            self.action_mean.copy_(a_mean)
+            self.action_std.copy_(a_std)
+        else:
+            self.action_mean.zero_()
+            self.action_std.fill_(1.0)
+
+        self.has_norm_stats.fill_(True)
+
+    def normalize_state(self, state: torch.Tensor) -> torch.Tensor:
+        """Z-score normalize proprioceptive state (supports history concatenation)."""
+        if not self.config.normalize_inputs:
+            return state
+        if state.shape[-1] == self.state_dim:
+            return (state - self.state_mean.to(state.dtype)) / self.state_std.to(state.dtype)
+        steps = state.shape[-1] // self.state_dim
+        reshaped = state.view(*state.shape[:-1], steps, self.state_dim)
+        normed = (reshaped - self.state_mean.to(state.dtype)) / self.state_std.to(state.dtype)
+        return normed.reshape(*state.shape[:-1], steps * self.state_dim)
+
+    def normalize_actions(self, actions: torch.Tensor) -> torch.Tensor:
+        """Z-score normalize action chunks."""
+        if not self.config.normalize_actions:
+            return actions
+        return (actions - self.action_mean.to(actions.dtype)) / self.action_std.to(actions.dtype)
+
+    def unnormalize_actions(self, actions: torch.Tensor) -> torch.Tensor:
+        """Invert Z-score normalization back to model target space."""
+        if not self.config.normalize_actions:
+            return actions
+        return actions * self.action_std.to(actions.dtype) + self.action_mean.to(actions.dtype)
+
+    def to_physical_actions(
+        self, pred_norm: torch.Tensor, state: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Convert normalized network outputs back to physical action units."""
+        return self.unnormalize_actions(pred_norm)
+
+    def encode_target_actions(
+        self, raw_actions: torch.Tensor, state: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """Convert physical target action chunks into normalized training target space."""
+        return self.normalize_actions(raw_actions)
+
+    def predict(self, state: torch.Tensor, images: torch.Tensor) -> torch.Tensor:
+        """Run prior-only deterministic inference and return physical action chunks."""
+        pred_norm, _, _ = self.forward(state=state, images=images)
+        return self.to_physical_actions(pred_norm, state)
+
     def reparameterize(self, mu: torch.Tensor, log_var: torch.Tensor) -> torch.Tensor:
         """Sample latent z using reparameterization trick."""
         log_var = torch.clamp(log_var, -20.0, 20.0)
@@ -312,7 +404,7 @@ class ACTPolicy(nn.Module):
             actions: Target action chunks (B, K, action_dim) for training mode.
 
         Returns:
-            pred_actions: (B, chunk_size, action_dim)
+            pred_actions: (B, chunk_size, action_dim) in normalized action space.
             mu: (B, latent_dim) or None
             log_var: (B, latent_dim) or None
         """
@@ -334,9 +426,14 @@ class ACTPolicy(nn.Module):
         ):
             raise ValueError("Action chunk shape differs from configuration")
 
+        state_norm = self.normalize_state(state)
+
         # 1. CVAE Latent variable sampling
         if actions is not None:
-            mu, log_var = self.cvae_encoder(state, actions, action_mask)
+            actions_norm = self.encode_target_actions(actions, state)
+            if action_mask is not None:
+                actions_norm = actions_norm * action_mask.unsqueeze(-1).to(actions_norm.dtype)
+            mu, log_var = self.cvae_encoder(state_norm, actions_norm, action_mask)
             z = self.reparameterize(mu, log_var)
         else:
             mu, log_var = None, None
@@ -350,7 +447,7 @@ class ACTPolicy(nn.Module):
 
         # 3. Assemble memory conditioning sequence
         z_token = self.latent_proj(z).unsqueeze(1)  # (B, 1, d_model)
-        state_token = self.state_proj(state).unsqueeze(1)  # (B, 1, d_model)
+        state_token = self.state_proj(state_norm).unsqueeze(1)  # (B, 1, d_model)
 
         memory = torch.cat(
             [z_token, state_token, camera_tokens], dim=1
@@ -369,16 +466,26 @@ class ACTPolicy(nn.Module):
         action_mask: Optional[torch.Tensor] = None,
         l1_weight: float = 1.0,
         kl_weight: float = 10.0,
+        sample_weights: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         """Compute combined imitation L1 and CVAE KL divergence loss."""
-        # L1 loss
         l1_diff = torch.abs(pred_actions - target_actions)
         if action_mask is not None:
-            # Mask shape (B, K) -> expand to (B, K, action_dim)
-            mask = action_mask.unsqueeze(-1)
-            l1_loss = (l1_diff * mask).sum() / (
-                mask.sum() * target_actions.shape[-1] + 1e-8
-            )
+            mask = action_mask.unsqueeze(-1).to(pred_actions.dtype)
+            if sample_weights is not None:
+                mask = mask * sample_weights.view(-1, 1, 1).to(pred_actions.dtype)
+            denom = mask.sum() * target_actions.shape[-1]
+            if float(denom.detach()) > 0.0:
+                l1_loss = (l1_diff * mask).sum() / denom
+            else:
+                l1_loss = pred_actions.sum() * 0.0
+        elif sample_weights is not None:
+            w = sample_weights.view(-1, 1, 1).to(pred_actions.dtype)
+            denom = w.sum() * target_actions.shape[1] * target_actions.shape[2]
+            if float(denom.detach()) > 0.0:
+                l1_loss = (l1_diff * w).sum() / denom
+            else:
+                l1_loss = pred_actions.sum() * 0.0
         else:
             l1_loss = l1_diff.mean()
 

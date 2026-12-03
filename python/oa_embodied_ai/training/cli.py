@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import logging
+import math
 import sys
+from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 from torch.utils.data import DataLoader
@@ -16,9 +18,11 @@ from torch.utils.data import DataLoader
 from .config import ACTConfig, load_config
 from .dataset import (
     MultiCameraACTDataset,
+    compute_channel_normalization_stats,
     find_episode_parquet_files,
     partition_episodes,
 )
+from .ema import ModelEMA
 from .evidence import execution_provenance, write_report
 from .gate import TrainingBlockedError, verify_training_gate
 from .inputs import assert_unchanged, bound_snapshot, json_sha256
@@ -43,6 +47,7 @@ def train_act(
     output_dir: Path = Path("outputs/c11_training"),
     smoke_test: bool = False,
     allow_synthetic_eval: bool = False,
+    overfit_single_episode: bool = False,
     *,
     input_manifest_path=None,
     policy_path=None,
@@ -76,6 +81,7 @@ def train_act(
             output_dir,
             smoke_test,
             allow_synthetic_eval,
+            overfit_single_episode,
             manifest_copy,
             policy_copy,
             dataset_path,
@@ -85,6 +91,36 @@ def train_act(
     return summary
 
 
+def _build_lr_scheduler(
+    optimizer: torch.optim.Optimizer, config: ACTConfig, total_steps: int
+) -> torch.optim.lr_scheduler.LambdaLR:
+    warmup_steps = int(config.warmup_steps)
+    schedule = config.lr_schedule
+    min_ratio = float(config.min_lr_ratio)
+    total = max(1, int(total_steps))
+
+    def lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        if schedule == "constant":
+            return 1.0
+        decay_steps = max(1, total - warmup_steps)
+        progress = min(1.0, max(0.0, float(step - warmup_steps) / float(decay_steps)))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return float(min_ratio + (1.0 - min_ratio) * cosine)
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+
+
+def _compute_grad_norm(parameters) -> float:
+    total_sq = 0.0
+    for param in parameters:
+        if param.grad is not None:
+            param_norm = float(param.grad.detach().data.norm(2).item())
+            total_sq += param_norm * param_norm
+    return math.sqrt(total_sq)
+
+
 def _train_snapshot(
     dataset_path,
     config,
@@ -92,6 +128,7 @@ def _train_snapshot(
     output_dir,
     smoke_test,
     allow_synthetic_eval,
+    overfit_single_episode,
     input_manifest_path,
     policy_path,
     original_dataset_path,
@@ -130,15 +167,25 @@ def _train_snapshot(
     if not ep_files:
         raise FileNotFoundError(f"No episode parquet files found under {dataset_path}")
 
-    train_eps, val_eps, train_indices, val_indices = partition_episodes(
-        ep_files, eval_split=config.eval_split, seed=config.seed
-    )
-    LOG.info(
-        "Partitioned %d episodes -> %d train, %d val",
-        len(ep_files),
-        len(train_eps),
-        len(val_eps),
-    )
+    if overfit_single_episode:
+        train_eps = [ep_files[0]]
+        val_eps = [ep_files[0]]
+        train_indices = [ep_files[0].episode_index]
+        val_indices = [ep_files[0].episode_index]
+        LOG.warning(
+            "Single-episode overfit sanity check active on episode %d; NOT_VERIFIED_PHYSICAL",
+            ep_files[0].episode_index,
+        )
+    else:
+        train_eps, val_eps, train_indices, val_indices = partition_episodes(
+            ep_files, eval_split=config.eval_split, seed=config.seed
+        )
+        LOG.info(
+            "Partitioned %d episodes -> %d train, %d val",
+            len(ep_files),
+            len(train_eps),
+            len(val_eps),
+        )
 
     output_dir.mkdir(parents=True, exist_ok=False)
     device = torch.device(
@@ -146,7 +193,7 @@ def _train_snapshot(
     )
     torch.manual_seed(config.seed)
 
-    # 3. Build Datasets
+    # 3. Build Datasets (fit normalization stats strictly on training split)
     train_dataset = MultiCameraACTDataset(
         dataset_path=dataset_path,
         episode_paths=train_eps,
@@ -161,92 +208,235 @@ def _train_snapshot(
         load_images=True,
         normalize_images=True,
     )
+    norm_stats_raw = compute_channel_normalization_stats(
+        train_dataset,
+        eps=config.norm_eps,
+        action_mode="absolute",
+        chunk_size=config.chunk_size,
+    )
+    norm_stats_serializable = {
+        "state_mean": [float(x) for x in norm_stats_raw["state_mean"].tolist()],
+        "state_std": [float(x) for x in norm_stats_raw["state_std"].tolist()],
+        "action_mean": [float(x) for x in norm_stats_raw["action_mean"].tolist()],
+        "action_std": [float(x) for x in norm_stats_raw["action_std"].tolist()],
+        "state_clamped_mask": list(norm_stats_raw["state_clamped_mask"]),
+        "action_clamped_mask": list(norm_stats_raw["action_clamped_mask"]),
+        "eps": float(norm_stats_raw["eps"]),
+        "num_frames": int(norm_stats_raw["num_frames"]),
+        "normalize_inputs": bool(config.normalize_inputs),
+        "normalize_actions": bool(config.normalize_actions),
+    }
 
     batch_size = 2 if smoke_test else config.batch_size
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
-    # 4. Instantiate ACT Policy
+    # 4. Instantiate ACT Policy, LR scheduler & EMA
     policy = ACTPolicy(config).to(device)
+    policy.set_normalization_stats(
+        norm_stats_raw["state_mean"],
+        norm_stats_raw["state_std"],
+        norm_stats_raw["action_mean"],
+        norm_stats_raw["action_std"],
+    )
     optimizer = torch.optim.AdamW(
         policy.parameters(), lr=config.lr, weight_decay=config.weight_decay
     )
 
     epochs = 2 if smoke_test else config.epochs
+    steps_per_epoch = min(2, len(train_loader)) if smoke_test else len(train_loader)
+    scheduler = _build_lr_scheduler(optimizer, config, epochs * max(1, steps_per_epoch))
+    ema = ModelEMA(policy, decay=config.ema_decay) if config.ema_decay > 0.0 else None
+
     LOG.info(
-        "Starting training on %s (epochs=%d, smoke_test=%s)", device, epochs, smoke_test
+        "Starting training on %s (epochs=%d, smoke_test=%s, overfit=%s)",
+        device,
+        epochs,
+        smoke_test,
+        overfit_single_episode,
     )
 
     train_loss_val = 0.0
+    train_l1_norm_val = 0.0
+    train_l1_phys_val = 0.0
     val_loss_val = 0.0
+    val_l1_phys_val = 0.0
+    initial_train_l1_norm: Optional[float] = None
+    initial_train_l1_phys: Optional[float] = None
+    best_val_l1 = float("inf")
+    best_epoch: Optional[int] = None
+    best_state_dict: Optional[Dict[str, torch.Tensor]] = None
+    epoch_history: List[Dict[str, Any]] = []
 
     for epoch in range(epochs):
         policy.train()
         epoch_loss = 0.0
+        epoch_l1_norm = 0.0
+        epoch_l1_phys = 0.0
+        epoch_grad_norm = 0.0
         steps = 0
+
+        effective_kl_weight = (
+            config.kl_weight * min(1.0, float(epoch + 1) / float(config.kl_warmup_epochs))
+            if config.kl_warmup_epochs > 0
+            else float(config.kl_weight)
+        )
 
         for batch in train_loader:
             states = batch["state"].to(device)
             images = batch["images"].to(device)
             actions = batch["actions"].to(device)
             masks = batch["action_mask"].to(device)
+            sample_weights = batch["sample_weight"].to(device)
 
             optimizer.zero_grad()
-            pred_actions, mu, log_var = policy(
+            pred_actions_norm, mu, log_var = policy(
                 state=states, images=images, actions=actions, action_mask=masks
             )
+            target_actions_norm = policy.encode_target_actions(actions, states)
             loss_dict = policy.compute_loss(
-                pred_actions=pred_actions,
-                target_actions=actions,
+                pred_actions=pred_actions_norm,
+                target_actions=target_actions_norm,
                 mu=mu,
                 log_var=log_var,
                 action_mask=masks,
                 l1_weight=config.l1_weight,
-                kl_weight=config.kl_weight,
+                kl_weight=effective_kl_weight,
+                sample_weights=sample_weights,
             )
             loss = loss_dict["loss"]
             if not torch.isfinite(loss):
                 raise ValueError("Nonfinite training loss")
             loss.backward()
+            if config.grad_clip_norm > 0.0:
+                grad_norm = float(
+                    torch.nn.utils.clip_grad_norm_(
+                        policy.parameters(), config.grad_clip_norm
+                    ).item()
+                )
+            else:
+                grad_norm = _compute_grad_norm(policy.parameters())
             optimizer.step()
+            scheduler.step()
+            if ema is not None:
+                ema.update(policy)
 
-            epoch_loss += loss.item()
+            with torch.no_grad():
+                pred_phys = policy.to_physical_actions(pred_actions_norm, states)
+                phys_l1 = policy.compute_loss(
+                    pred_actions=pred_phys,
+                    target_actions=actions,
+                    mu=None,
+                    log_var=None,
+                    action_mask=masks,
+                    l1_weight=1.0,
+                    kl_weight=0.0,
+                )["l1_loss"].item()
+
+            epoch_loss += float(loss.item())
+            epoch_l1_norm += float(loss_dict["l1_loss"].item())
+            epoch_l1_phys += float(phys_l1)
+            epoch_grad_norm += float(grad_norm)
             steps += 1
 
             if smoke_test and steps >= 2:
                 break
 
         train_loss_val = epoch_loss / max(1, steps)
-        LOG.info("Epoch %d/%d - Train Loss: %.4f", epoch + 1, epochs, train_loss_val)
+        train_l1_norm_val = epoch_l1_norm / max(1, steps)
+        train_l1_phys_val = epoch_l1_phys / max(1, steps)
+        mean_grad_norm = epoch_grad_norm / max(1, steps)
+        effective_lr = float(optimizer.param_groups[0]["lr"])
+        if initial_train_l1_norm is None:
+            initial_train_l1_norm = train_l1_norm_val
+            initial_train_l1_phys = train_l1_phys_val
 
-        # Validation step
-        policy.eval()
-        val_epoch_loss = 0.0
-        val_steps = 0
-        with torch.no_grad():
-            for batch in val_loader:
-                states = batch["state"].to(device)
-                images = batch["images"].to(device)
-                actions = batch["actions"].to(device)
-                masks = batch["action_mask"].to(device)
+        LOG.info(
+            "Epoch %d/%d - Train Loss: %.4f (L1_norm=%.4f, L1_phys=%.4f, lr=%.2e, kl_w=%.2f, grad=%.3f)",
+            epoch + 1,
+            epochs,
+            train_loss_val,
+            train_l1_norm_val,
+            train_l1_phys_val,
+            effective_lr,
+            effective_kl_weight,
+            mean_grad_norm,
+        )
 
-                pred_actions, mu, log_var = policy(state=states, images=images)
-                loss_dict = policy.compute_loss(
-                    pred_actions=pred_actions,
-                    target_actions=actions,
-                    mu=mu,
-                    log_var=log_var,
-                    action_mask=masks,
-                    l1_weight=config.l1_weight,
-                    kl_weight=config.kl_weight,
-                )
-                val_epoch_loss += loss_dict["loss"].item()
-                val_steps += 1
-                if smoke_test and val_steps >= 2:
-                    break
+        # Validation step (prior-only z = 0)
+        val_ctx = (
+            ema.applied_to(policy)
+            if (ema is not None and config.use_ema_for_best)
+            else nullcontext()
+        )
+        with val_ctx:
+            policy.eval()
+            val_epoch_loss = 0.0
+            val_epoch_phys_l1 = 0.0
+            val_steps = 0
+            with torch.no_grad():
+                for batch in val_loader:
+                    states = batch["state"].to(device)
+                    images = batch["images"].to(device)
+                    actions = batch["actions"].to(device)
+                    masks = batch["action_mask"].to(device)
 
-        val_loss_val = val_epoch_loss / max(1, val_steps)
-        LOG.info("Epoch %d/%d - Val Loss: %.4f", epoch + 1, epochs, val_loss_val)
+                    pred_actions_norm, mu, log_var = policy(state=states, images=images)
+                    target_actions_norm = policy.encode_target_actions(actions, states)
+                    loss_dict = policy.compute_loss(
+                        pred_actions=pred_actions_norm,
+                        target_actions=target_actions_norm,
+                        mu=mu,
+                        log_var=log_var,
+                        action_mask=masks,
+                        l1_weight=config.l1_weight,
+                        kl_weight=effective_kl_weight,
+                    )
+                    pred_phys = policy.to_physical_actions(pred_actions_norm, states)
+                    phys_l1 = policy.compute_loss(
+                        pred_actions=pred_phys,
+                        target_actions=actions,
+                        mu=None,
+                        log_var=None,
+                        action_mask=masks,
+                        l1_weight=1.0,
+                        kl_weight=0.0,
+                    )["l1_loss"].item()
+                    val_epoch_loss += float(loss_dict["loss"].item())
+                    val_epoch_phys_l1 += float(phys_l1)
+                    val_steps += 1
+                    if smoke_test and val_steps >= 2:
+                        break
+
+            val_loss_val = val_epoch_loss / max(1, val_steps)
+            val_l1_phys_val = val_epoch_phys_l1 / max(1, val_steps)
+            if config.save_best_checkpoint and val_loss_val < best_val_l1:
+                best_val_l1 = val_loss_val
+                best_epoch = epoch + 1
+                best_state_dict = {
+                    k: v.detach().cpu().clone() for k, v in policy.state_dict().items()
+                }
+
+        LOG.info(
+            "Epoch %d/%d - Val Prior L1 (norm): %.4f (phys: %.4f)",
+            epoch + 1,
+            epochs,
+            val_loss_val,
+            val_l1_phys_val,
+        )
+        epoch_history.append(
+            {
+                "epoch": epoch + 1,
+                "train_loss": train_loss_val,
+                "train_l1_norm": train_l1_norm_val,
+                "train_l1_physical": train_l1_phys_val,
+                "val_loss": val_loss_val,
+                "val_l1_physical": val_l1_phys_val,
+                "effective_lr": effective_lr,
+                "effective_kl_weight": effective_kl_weight,
+                "grad_norm": mean_grad_norm,
+            }
+        )
 
     # Do not publish success after any source/snapshot/policy mutation.
     try:
@@ -275,37 +465,104 @@ def _train_snapshot(
         },
     )
 
-    # 5. Save final checkpoint; no best-checkpoint selection is implemented.
-    ckpt_path = output_dir / "act_policy_last.pt"
-    ckpt_payload = {
-        "model_state_dict": policy.state_dict(),
+    # 5. Save checkpoints (last, best validation prior, and optional EMA)
+    base_ckpt_meta = {
         "config": config.to_dict(),
+        "normalization_stats": norm_stats_serializable,
         "provenance": provenance,
         "gate_evidence": gate_evidence,
         "train_indices": train_indices,
         "val_indices": val_indices,
+        "is_overfit_sanity_check": bool(overfit_single_episode),
         "gate_status": {
             "source_profile": gate_status.source_profile,
             "quality_status": gate_status.quality_status,
             "is_synthetic_override": gate_status.is_synthetic_override,
         },
     }
-    torch.save(ckpt_payload, ckpt_path)
+
+    ckpt_path = output_dir / "act_policy_last.pt"
+    torch.save(
+        {
+            "model_state_dict": {
+                k: v.detach().cpu() for k, v in policy.state_dict().items()
+            },
+            **base_ckpt_meta,
+        },
+        ckpt_path,
+    )
     ckpt_sha256 = compute_file_sha256(ckpt_path)
     (output_dir / "act_policy_last.pt.sha256").write_text(ckpt_sha256, encoding="utf-8")
     LOG.info("Saved checkpoint to %s (SHA-256: %s)", ckpt_path, ckpt_sha256)
+
+    best_ckpt_path: Optional[Path] = None
+    best_ckpt_sha256: Optional[str] = None
+    if config.save_best_checkpoint and best_state_dict is not None:
+        best_ckpt_path = output_dir / "act_policy_best.pt"
+        torch.save(
+            {
+                "model_state_dict": best_state_dict,
+                "best_epoch": best_epoch,
+                "best_val_l1": best_val_l1,
+                **base_ckpt_meta,
+            },
+            best_ckpt_path,
+        )
+        best_ckpt_sha256 = compute_file_sha256(best_ckpt_path)
+        (output_dir / "act_policy_best.pt.sha256").write_text(
+            best_ckpt_sha256, encoding="utf-8"
+        )
+
+    ema_ckpt_path: Optional[Path] = None
+    ema_ckpt_sha256: Optional[str] = None
+    if ema is not None:
+        ema_ckpt_path = output_dir / "act_policy_ema.pt"
+        torch.save(
+            {
+                "model_state_dict": {
+                    k: v.detach().cpu() for k, v in ema.state_dict().items()
+                },
+                "ema_decay": float(config.ema_decay),
+                **base_ckpt_meta,
+            },
+            ema_ckpt_path,
+        )
+        ema_ckpt_sha256 = compute_file_sha256(ema_ckpt_path)
+        (output_dir / "act_policy_ema.pt.sha256").write_text(
+            ema_ckpt_sha256, encoding="utf-8"
+        )
 
     # 6. Save Training Metadata Summary
     summary = {
         "status": "COMPLETED",
         "checkpoint_path": str(ckpt_path),
         "checkpoint_sha256": ckpt_sha256,
+        "best_checkpoint_path": str(best_ckpt_path) if best_ckpt_path else None,
+        "best_checkpoint_sha256": best_ckpt_sha256,
+        "best_epoch": best_epoch,
+        "best_val_l1": best_val_l1 if best_epoch is not None else None,
+        "ema_checkpoint_path": str(ema_ckpt_path) if ema_ckpt_path else None,
+        "ema_checkpoint_sha256": ema_ckpt_sha256,
         "dataset_path": str(original_dataset_path),
         "train_episodes": train_indices,
         "val_episodes": val_indices,
         "train_loss": train_loss_val,
         "val_loss": val_loss_val,
         "smoke_test": smoke_test,
+        "is_overfit_sanity_check": bool(overfit_single_episode),
+        "overfit_metrics": (
+            {
+                "initial_train_l1_norm": initial_train_l1_norm,
+                "final_train_l1_norm": train_l1_norm_val,
+                "initial_train_l1_physical": initial_train_l1_phys,
+                "final_train_l1_physical": train_l1_phys_val,
+            }
+            if overfit_single_episode
+            else None
+        ),
+        "computed_chunk_duration_sec": config.computed_chunk_duration_sec,
+        "normalization_stats": norm_stats_serializable,
+        "epoch_history": epoch_history,
         "gate_status": gate_status.quality_status,
         "source_profile": gate_status.source_profile,
         "is_synthetic_override": gate_status.is_synthetic_override,
@@ -313,7 +570,10 @@ def _train_snapshot(
         "production_acceptance": "NOT_VERIFIED",
         "offline_metrics": {
             "train_loss": train_loss_val,
+            "train_l1_norm": train_l1_norm_val,
+            "train_l1_physical": train_l1_phys_val,
             "validation_prior_l1": val_loss_val,
+            "validation_prior_l1_physical": val_l1_phys_val,
         },
         "gate_evidence": gate_evidence,
         "provenance": provenance,
@@ -362,6 +622,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Allow synthetic/Gazebo data override",
     )
     parser.add_argument(
+        "--overfit-single-episode",
+        action="store_true",
+        help="Overfit sanity check on a single episode (NOT_VERIFIED_PHYSICAL)",
+    )
+    parser.add_argument(
         "--epochs", type=int, default=None, help="Number of training epochs"
     )
     parser.add_argument("--batch-size", type=int, default=None, help="Batch size")
@@ -405,6 +670,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             output_dir=args.output_dir,
             smoke_test=args.smoke_test,
             allow_synthetic_eval=args.allow_synthetic_eval,
+            overfit_single_episode=args.overfit_single_episode,
             input_manifest_path=args.input_manifest,
             policy_path=args.policy,
         )

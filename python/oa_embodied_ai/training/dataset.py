@@ -18,7 +18,7 @@ import logging
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -276,6 +276,7 @@ class MultiCameraACTDataset(Dataset):
         self.camera_keys = list(config.camera_keys)
         self.preprocessor = ImagePreprocessor(config.image_size, normalize_images)
         self.samples = []
+        self.episodes_data: List[Dict[str, Any]] = []
         self._load_dataset_index()
         if not self.samples:
             raise ValueError("No samples in selected native episodes")
@@ -355,6 +356,13 @@ class MultiCameraACTDataset(Dataset):
                 key: _video_binding(self.dataset_path, info, episode, key)
                 for key in self.camera_keys
             }
+            self.episodes_data.append(
+                {
+                    "episode_index": index,
+                    "states": states,
+                    "actions": actions,
+                }
+            )
             for t in range(len(rows)):
                 self.samples.append(
                     dict(
@@ -376,6 +384,19 @@ class MultiCameraACTDataset(Dataset):
         chunk = np.zeros((self.chunk_size, self.config.action_dim), dtype=np.float32)
         chunk[:count] = actions[t : t + count]
         mask = torch.arange(self.chunk_size) < count
+        sample_weight = 1.0
+        if (
+            self.config.min_motion_threshold > 0.0
+            and self.config.idle_frame_weight < 1.0
+            and count > 0
+        ):
+            if self.config.state_dim == self.config.action_dim:
+                ref = sample["state"][None, :]
+            else:
+                ref = chunk[0:1]
+            motion = float(np.max(np.abs(chunk[:count] - ref)))
+            if motion < self.config.min_motion_threshold:
+                sample_weight = float(self.config.idle_frame_weight)
         images = []
         for key in self.camera_keys:
             path, positions = sample["video_map"][key]
@@ -388,4 +409,84 @@ class MultiCameraACTDataset(Dataset):
             "images": torch.stack(images),
             "actions": torch.from_numpy(chunk),
             "action_mask": mask,
+            "sample_weight": torch.tensor(sample_weight, dtype=torch.float32),
         }
+
+
+def compute_channel_normalization_stats(
+    source: MultiCameraACTDataset | Sequence[Tuple[np.ndarray, np.ndarray]],
+    *,
+    eps: float = 1e-6,
+    action_mode: str = "absolute",
+    chunk_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compute per-channel mean/std strictly from training episodes without video decode.
+
+    Channels with standard deviation below ``eps`` (constant channels such as fixed
+    mast placeholders or discrete stops) have std clamped to ``1.0`` to avoid NaN/Inf.
+    """
+    if eps <= 0 or not np.isfinite(eps):
+        raise ValueError("eps must be finite and positive")
+    if action_mode not in ("absolute", "delta"):
+        raise ValueError("action_mode must be 'absolute' or 'delta'")
+
+    if isinstance(source, MultiCameraACTDataset):
+        pairs = [(ep["states"], ep["actions"]) for ep in source.episodes_data]
+        if chunk_size is None:
+            chunk_size = source.chunk_size
+    else:
+        pairs = list(source)
+
+    if not pairs:
+        raise ValueError("Cannot compute normalization stats from empty episode set")
+
+    state_list = []
+    action_target_list = []
+    for states, actions in pairs:
+        states_arr = np.asarray(states, dtype=np.float64)
+        actions_arr = np.asarray(actions, dtype=np.float64)
+        if states_arr.ndim != 2 or actions_arr.ndim != 2 or len(states_arr) != len(actions_arr):
+            raise ValueError("Episode state/action arrays must be 2D with matching length")
+        if len(states_arr) == 0:
+            continue
+        state_list.append(states_arr)
+        if action_mode == "absolute":
+            action_target_list.append(actions_arr)
+        else:
+            if states_arr.shape[1] != actions_arr.shape[1]:
+                raise ValueError("action_mode='delta' requires state_dim == action_dim")
+            k_max = int(chunk_size) if chunk_size is not None else len(actions_arr)
+            deltas = []
+            T = len(actions_arr)
+            for t in range(T):
+                count = min(k_max, T - t)
+                deltas.append(actions_arr[t : t + count] - states_arr[t : t + 1])
+            action_target_list.append(np.concatenate(deltas, axis=0))
+
+    if not state_list or not action_target_list:
+        raise ValueError("No valid frames available for normalization statistics")
+
+    all_states = np.concatenate(state_list, axis=0)
+    all_actions = np.concatenate(action_target_list, axis=0)
+
+    state_mean = np.mean(all_states, axis=0)
+    raw_state_std = np.std(all_states, axis=0)
+    state_clamped = raw_state_std < eps
+    state_std = np.where(state_clamped, 1.0, raw_state_std)
+
+    action_mean = np.mean(all_actions, axis=0)
+    raw_action_std = np.std(all_actions, axis=0)
+    action_clamped = raw_action_std < eps
+    action_std = np.where(action_clamped, 1.0, raw_action_std)
+
+    return {
+        "state_mean": state_mean.astype(np.float32),
+        "state_std": state_std.astype(np.float32),
+        "action_mean": action_mean.astype(np.float32),
+        "action_std": action_std.astype(np.float32),
+        "state_clamped_mask": [bool(x) for x in state_clamped.tolist()],
+        "action_clamped_mask": [bool(x) for x in action_clamped.tolist()],
+        "eps": float(eps),
+        "action_mode": action_mode,
+        "num_frames": int(len(all_states)),
+    }

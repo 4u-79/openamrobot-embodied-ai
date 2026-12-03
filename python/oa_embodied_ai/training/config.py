@@ -8,9 +8,10 @@ Supports:
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import yaml
 
@@ -88,6 +89,31 @@ class ACTConfig:
     seed: int = 42
     device: str = "cpu"
 
+    # v0.2: Normalization, optimization hygiene, EMA & control-rate binding
+    normalize_inputs: bool = True
+    normalize_actions: bool = True
+    norm_eps: float = 1e-6
+    grad_clip_norm: float = 1.0
+    warmup_steps: int = 0
+    lr_schedule: str = "cosine"
+    min_lr_ratio: float = 0.05
+    kl_warmup_epochs: int = 0
+    ema_decay: float = 0.0
+    save_best_checkpoint: bool = True
+    use_ema_for_best: bool = True
+    control_hz: float = 30.0
+    chunk_duration_sec: Optional[float] = None
+    min_motion_threshold: float = 0.0
+    idle_frame_weight: float = 1.0
+
+    def __post_init__(self) -> None:
+        self.image_size = tuple(self.image_size)
+
+    @property
+    def computed_chunk_duration_sec(self) -> float:
+        """Physical duration covered by one predicted action chunk in seconds."""
+        return float(self.chunk_size) / float(self.control_hz)
+
     def validate(self):
         expected = {
             "openamrobot-fixed-mast-19dof": OPENAMROBOT_19DOF_CHANNELS,
@@ -143,6 +169,86 @@ class ACTConfig:
             type(i) is not int or i < 32 for i in self.image_size
         ):
             raise ValueError("image_size must contain two integers >= 32")
+
+        for bkey in (
+            "normalize_inputs",
+            "normalize_actions",
+            "save_best_checkpoint",
+            "use_ema_for_best",
+        ):
+            if type(getattr(self, bkey)) is not bool:
+                raise ValueError(f"{bkey} must be a boolean")
+
+        if (
+            isinstance(self.norm_eps, bool)
+            or not isinstance(self.norm_eps, (int, float))
+            or not math.isfinite(self.norm_eps)
+            or self.norm_eps <= 0
+        ):
+            raise ValueError("norm_eps must be a finite positive number")
+        if (
+            isinstance(self.grad_clip_norm, bool)
+            or not isinstance(self.grad_clip_norm, (int, float))
+            or not math.isfinite(self.grad_clip_norm)
+            or self.grad_clip_norm < 0
+        ):
+            raise ValueError("grad_clip_norm must be a finite non-negative number")
+        if type(self.warmup_steps) is not int or self.warmup_steps < 0:
+            raise ValueError("warmup_steps must be a non-negative integer")
+        if self.lr_schedule not in ("constant", "cosine"):
+            raise ValueError("lr_schedule must be 'constant' or 'cosine'")
+        if (
+            isinstance(self.min_lr_ratio, bool)
+            or not isinstance(self.min_lr_ratio, (int, float))
+            or not math.isfinite(self.min_lr_ratio)
+            or not 0.0 <= self.min_lr_ratio <= 1.0
+        ):
+            raise ValueError("min_lr_ratio must be in [0.0, 1.0]")
+        if type(self.kl_warmup_epochs) is not int or self.kl_warmup_epochs < 0:
+            raise ValueError("kl_warmup_epochs must be a non-negative integer")
+        if (
+            isinstance(self.ema_decay, bool)
+            or not isinstance(self.ema_decay, (int, float))
+            or not math.isfinite(self.ema_decay)
+            or not 0.0 <= self.ema_decay < 1.0
+        ):
+            raise ValueError("ema_decay must be in [0.0, 1.0)")
+        if (
+            isinstance(self.control_hz, bool)
+            or not isinstance(self.control_hz, (int, float))
+            or not math.isfinite(self.control_hz)
+            or self.control_hz <= 0
+        ):
+            raise ValueError("control_hz must be a finite positive number")
+        if self.chunk_duration_sec is not None:
+            if (
+                isinstance(self.chunk_duration_sec, bool)
+                or not isinstance(self.chunk_duration_sec, (int, float))
+                or not math.isfinite(self.chunk_duration_sec)
+                or self.chunk_duration_sec <= 0
+            ):
+                raise ValueError("chunk_duration_sec must be a finite positive number")
+            expected_dur = float(self.chunk_size) / float(self.control_hz)
+            if abs(expected_dur - float(self.chunk_duration_sec)) > (
+                1.0 / float(self.control_hz)
+            ) + 1e-9:
+                raise ValueError(
+                    "chunk_size / control_hz differs from chunk_duration_sec by more than one control tick"
+                )
+        if (
+            isinstance(self.min_motion_threshold, bool)
+            or not isinstance(self.min_motion_threshold, (int, float))
+            or not math.isfinite(self.min_motion_threshold)
+            or self.min_motion_threshold < 0.0
+        ):
+            raise ValueError("min_motion_threshold must be a finite non-negative number")
+        if (
+            isinstance(self.idle_frame_weight, bool)
+            or not isinstance(self.idle_frame_weight, (int, float))
+            or not math.isfinite(self.idle_frame_weight)
+            or not 0.0 < self.idle_frame_weight <= 1.0
+        ):
+            raise ValueError("idle_frame_weight must be in (0.0, 1.0]")
         return self
 
     def to_dict(self) -> Dict[str, Any]:
@@ -195,6 +301,8 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
         cfg.action_dim = m.get("action_dim", cfg.action_dim)
         cfg.chunk_size = m.get("chunk_size", cfg.chunk_size)
         cfg.fps = m.get("fps", cfg.fps)
+        cfg.control_hz = m.get("control_hz", float(cfg.fps))
+        cfg.chunk_duration_sec = m.get("chunk_duration_sec", cfg.chunk_duration_sec)
         cfg.d_model = m.get("d_model", cfg.d_model)
         cfg.n_heads = m.get("n_heads", cfg.n_heads)
         cfg.enc_layers = m.get("enc_layers", cfg.enc_layers)
@@ -221,6 +329,23 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
         cfg.eval_split = t.get("eval_split", cfg.eval_split)
         cfg.seed = t.get("seed", cfg.seed)
         cfg.device = t.get("device", cfg.device)
+        cfg.normalize_inputs = t.get("normalize_inputs", cfg.normalize_inputs)
+        cfg.normalize_actions = t.get("normalize_actions", cfg.normalize_actions)
+        cfg.norm_eps = t.get("norm_eps", cfg.norm_eps)
+        cfg.grad_clip_norm = t.get("grad_clip_norm", cfg.grad_clip_norm)
+        cfg.warmup_steps = t.get("warmup_steps", cfg.warmup_steps)
+        cfg.lr_schedule = t.get("lr_schedule", cfg.lr_schedule)
+        cfg.min_lr_ratio = t.get("min_lr_ratio", cfg.min_lr_ratio)
+        cfg.kl_warmup_epochs = t.get("kl_warmup_epochs", cfg.kl_warmup_epochs)
+        cfg.ema_decay = t.get("ema_decay", cfg.ema_decay)
+        cfg.save_best_checkpoint = t.get(
+            "save_best_checkpoint", cfg.save_best_checkpoint
+        )
+        cfg.use_ema_for_best = t.get("use_ema_for_best", cfg.use_ema_for_best)
+        cfg.min_motion_threshold = t.get(
+            "min_motion_threshold", cfg.min_motion_threshold
+        )
+        cfg.idle_frame_weight = t.get("idle_frame_weight", cfg.idle_frame_weight)
         return cfg.validate()
 
     # Flat dict format
@@ -230,7 +355,7 @@ def load_config(path: Union[str, Path]) -> ACTConfig:
         cfg.expected_camera_keys = list(data["camera_keys"])
     for k, v in data.items():
         if hasattr(cfg, k):
-            setattr(cfg, k, v)
+            setattr(cfg, k, tuple(v) if k == "image_size" else v)
     return cfg.validate()
 
 
@@ -247,6 +372,9 @@ def save_config(config: ACTConfig, path: Union[str, Path]) -> None:
             "action_dim": config.action_dim,
             "chunk_size": config.chunk_size,
             "fps": config.fps,
+            "control_hz": config.control_hz,
+            "chunk_duration_sec": config.chunk_duration_sec,
+            "computed_chunk_duration_sec": round(config.computed_chunk_duration_sec, 6),
             "d_model": config.d_model,
             "n_heads": config.n_heads,
             "enc_layers": config.enc_layers,
@@ -270,6 +398,19 @@ def save_config(config: ACTConfig, path: Union[str, Path]) -> None:
             "eval_split": config.eval_split,
             "seed": config.seed,
             "device": config.device,
+            "normalize_inputs": config.normalize_inputs,
+            "normalize_actions": config.normalize_actions,
+            "norm_eps": config.norm_eps,
+            "grad_clip_norm": config.grad_clip_norm,
+            "warmup_steps": config.warmup_steps,
+            "lr_schedule": config.lr_schedule,
+            "min_lr_ratio": config.min_lr_ratio,
+            "kl_warmup_epochs": config.kl_warmup_epochs,
+            "ema_decay": config.ema_decay,
+            "save_best_checkpoint": config.save_best_checkpoint,
+            "use_ema_for_best": config.use_ema_for_best,
+            "min_motion_threshold": config.min_motion_threshold,
+            "idle_frame_weight": config.idle_frame_weight,
         },
         "loss": {
             "type": "l1_plus_kl",

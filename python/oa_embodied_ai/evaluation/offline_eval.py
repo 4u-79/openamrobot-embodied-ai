@@ -59,6 +59,10 @@ def temporal_ensemble_predict(
                 else None
             )
             pred_chunk, _, _ = model(state=s_t, images=img_t)
+            if hasattr(model, "to_physical_actions"):
+                pred_chunk = model.to_physical_actions(pred_chunk, s_t)
+            elif hasattr(model, "unnormalize_actions"):
+                pred_chunk = model.unnormalize_actions(pred_chunk)
             if (
                 pred_chunk.shape != (1, chunk_size, action_dim)
                 or not torch.isfinite(pred_chunk).all()
@@ -100,6 +104,10 @@ def compute_chunk_discontinuity(
                 else None
             )
             chunk_k, _, _ = model(state=s_k, images=img_k)
+            if hasattr(model, "to_physical_actions"):
+                chunk_k = model.to_physical_actions(chunk_k, s_k)
+            elif hasattr(model, "unnormalize_actions"):
+                chunk_k = model.unnormalize_actions(chunk_k)
 
             next_t = start_t + chunk_size
             s_k1 = (
@@ -111,6 +119,10 @@ def compute_chunk_discontinuity(
                 else None
             )
             chunk_k1, _, _ = model(state=s_k1, images=img_k1)
+            if hasattr(model, "to_physical_actions"):
+                chunk_k1 = model.to_physical_actions(chunk_k1, s_k1)
+            elif hasattr(model, "unnormalize_actions"):
+                chunk_k1 = model.unnormalize_actions(chunk_k1)
 
             # Delta between last step of chunk k (index chunk_size - 1) and first step of chunk k+1 (index 0)
             last_k = chunk_k[0, chunk_size - 1].cpu().numpy()

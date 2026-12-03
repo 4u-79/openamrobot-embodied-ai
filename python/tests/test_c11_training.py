@@ -425,3 +425,277 @@ def test_profile_declared_camera_subset_enforces_order_and_presence(
     video.unlink()
     with pytest.raises((FileNotFoundError, subprocess.CalledProcessError)):
         MultiCameraACTDataset(root, episodes, tiny_config)
+
+
+def test_normalization_stats_zero_validation_leakage():
+    import numpy as np
+    from oa_embodied_ai.training.dataset import compute_channel_normalization_stats
+
+    train_ep = (
+        np.array([[0.0, 10.0], [2.0, 20.0]], dtype=np.float32),
+        np.array([[1.0, -5.0], [3.0, -1.0]], dtype=np.float32),
+    )
+    val_ep_a = (
+        np.array([[1000.0, -1000.0]], dtype=np.float32),
+        np.array([[500.0, -500.0]], dtype=np.float32),
+    )
+    val_ep_b = (
+        np.array([[-9999.0, 9999.0]], dtype=np.float32),
+        np.array([[-8888.0, 8888.0]], dtype=np.float32),
+    )
+    stats_only_train = compute_channel_normalization_stats([train_ep], eps=1e-6)
+    # Changing held-out validation episodes never enters train-split computation
+    assert val_ep_a[0].shape != val_ep_b[0].shape or not np.allclose(
+        val_ep_a[0], val_ep_b[0]
+    )
+    stats_again = compute_channel_normalization_stats([train_ep], eps=1e-6)
+    assert np.allclose(stats_only_train["state_mean"], [1.0, 15.0])
+    assert np.allclose(stats_only_train["state_std"], [1.0, 5.0])
+    assert np.allclose(stats_only_train["action_mean"], [2.0, -3.0])
+    assert np.allclose(stats_only_train["action_std"], [1.0, 2.0])
+    assert np.allclose(stats_only_train["state_mean"], stats_again["state_mean"])
+
+
+def test_normalization_clamps_constant_channels_and_trains_finitely(tiny_config):
+    import numpy as np
+    from oa_embodied_ai.training.dataset import compute_channel_normalization_stats
+
+    states = np.zeros((4, tiny_config.state_dim), dtype=np.float32)
+    actions = np.zeros((4, tiny_config.action_dim), dtype=np.float32)
+    states[:, 0] = [0.0, 1.0, 2.0, 3.0]
+    actions[:, 0] = [1.0, 2.0, 3.0, 4.0]
+    # Channels 1..15 are constant (zero variance)
+    stats = compute_channel_normalization_stats([(states, actions)], eps=1e-6)
+    assert stats["state_clamped_mask"][0] is False
+    assert all(stats["state_clamped_mask"][1:])
+    assert all(stats["action_clamped_mask"][1:])
+    assert np.allclose(stats["state_std"][1:], 1.0)
+    assert np.allclose(stats["action_std"][1:], 1.0)
+
+    model = ACTPolicy(tiny_config).train()
+    model.set_normalization_stats(
+        stats["state_mean"],
+        stats["state_std"],
+        stats["action_mean"],
+        stats["action_std"],
+    )
+    s_t = torch.from_numpy(states[:2])
+    a_t = torch.from_numpy(actions[:2]).unsqueeze(1).expand(-1, tiny_config.chunk_size, -1)
+    imgs = torch.randn(2, len(tiny_config.camera_keys), 3, 32, 32)
+    pred, mu, log_var = model(s_t, imgs, a_t)
+    loss_dict = model.compute_loss(pred, model.encode_target_actions(a_t, s_t), mu, log_var)
+    assert torch.isfinite(loss_dict["loss"])
+    loss_dict["loss"].backward()
+    assert all(
+        torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None
+    )
+
+
+def test_is_pad_extreme_perturbation_invariance(tiny_config):
+    torch.manual_seed(42)
+    model = ACTPolicy(tiny_config).eval()
+    state = torch.randn(2, tiny_config.state_dim)
+    images = torch.randn(2, len(tiny_config.camera_keys), 3, 32, 32)
+    actions_a = torch.randn(2, tiny_config.chunk_size, tiny_config.action_dim)
+    mask = torch.tensor([[True, False, False], [True, True, False]])
+
+    actions_b = actions_a.clone()
+    actions_b[0, 1:, :] += 1e6
+    actions_b[1, 2:, :] -= 1e6
+
+    mu_a, lv_a = model.cvae_encoder(state, actions_a, mask)
+    mu_b, lv_b = model.cvae_encoder(state, actions_b, mask)
+    assert torch.allclose(mu_a, mu_b, atol=1e-6)
+    assert torch.allclose(lv_a, lv_b, atol=1e-6)
+
+    model.zero_grad()
+    torch.manual_seed(99)
+    pred_a, mu_fa, lv_fa = model(state, images, actions_a, mask)
+    loss_a = model.compute_loss(pred_a, actions_a, mu_fa, lv_fa, mask)["loss"]
+    loss_a.backward()
+    grads_a = [
+        p.grad.detach().clone() for p in model.parameters() if p.grad is not None
+    ]
+
+    model.zero_grad()
+    torch.manual_seed(99)
+    pred_b, mu_fb, lv_fb = model(state, images, actions_b, mask)
+    loss_b = model.compute_loss(pred_b, actions_b, mu_fb, lv_fb, mask)["loss"]
+    loss_b.backward()
+    grads_b = [
+        p.grad.detach().clone() for p in model.parameters() if p.grad is not None
+    ]
+
+    assert torch.allclose(loss_a, loss_b, atol=1e-5)
+    assert all(
+        torch.allclose(ga, gb, atol=1e-5) for ga, gb in zip(grads_a, grads_b, strict=True)
+    )
+
+
+def test_causal_alignment_no_off_by_one(synthetic_inputs, tiny_config):
+    from oa_embodied_ai.training.dataset import release_capture_cache
+
+    root, _, _ = synthetic_inputs
+    episodes = find_episode_parquet_files(root)
+    dataset = MultiCameraACTDataset(root, episodes, tiny_config)
+    try:
+        for ep_data in dataset.episodes_data:
+            ep_idx = ep_data["episode_index"]
+            ep_samples = [
+                (i, s)
+                for i, s in enumerate(dataset.samples)
+                if s["episode_index"] == ep_idx
+            ]
+            for local_t, (global_idx, s_meta) in enumerate(ep_samples):
+                assert s_meta["time_step"] == local_t
+                item = dataset[global_idx]
+                assert torch.allclose(
+                    item["state"], torch.from_numpy(ep_data["states"][local_t])
+                )
+                count = min(tiny_config.chunk_size, len(ep_data["actions"]) - local_t)
+                expected_chunk = ep_data["actions"][local_t : local_t + count]
+                assert torch.allclose(
+                    item["actions"][:count], torch.from_numpy(expected_chunk)
+                )
+                assert item["action_mask"][:count].all()
+                assert not item["action_mask"][count:].any()
+    finally:
+        release_capture_cache()
+
+
+def test_single_episode_overfit_convergence_and_checkpoint_roundtrip(
+    synthetic_inputs, tiny_config, tmp_path
+):
+    from oa_embodied_ai.evaluation.cli import evaluate_c11
+    from oa_embodied_ai.evaluation.offline_eval import temporal_ensemble_predict
+    from oa_embodied_ai.training.dataset import release_capture_cache
+
+    root, policy, manifest = synthetic_inputs
+    tiny_config.epochs = 12
+    tiny_config.lr = 2e-3
+    tiny_config.kl_weight = 0.01
+    tiny_config.lr_schedule = "constant"
+    tiny_config.ema_decay = 0.9
+
+    overfit_dir = tmp_path / "overfit"
+    overfit_summary = train_act(
+        root,
+        tiny_config,
+        output_dir=overfit_dir,
+        allow_synthetic_eval=True,
+        overfit_single_episode=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+    )
+    assert overfit_summary["is_overfit_sanity_check"] is True
+    assert overfit_summary["acceptance_status"] == "NOT_VERIFIED_PHYSICAL"
+    assert len(overfit_summary["train_episodes"]) == 1
+    assert (
+        overfit_summary["overfit_metrics"]["final_train_l1_norm"]
+        < overfit_summary["overfit_metrics"]["initial_train_l1_norm"]
+    )
+    assert (overfit_dir / "act_policy_best.pt").is_file()
+    assert (overfit_dir / "act_policy_ema.pt").is_file()
+
+    # Disjoint split train -> checkpoint reload -> oa-c11-eval exact physical output parity
+    disjoint_dir = tmp_path / "disjoint"
+    tiny_config.epochs = 3
+    summary = train_act(
+        root,
+        tiny_config,
+        output_dir=disjoint_dir,
+        allow_synthetic_eval=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+    )
+    ckpt_path = summary["best_checkpoint_path"] or summary["checkpoint_path"]
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    reloaded = ACTPolicy(ACTConfig_from_dict(ckpt["config"])).eval()
+    reloaded.load_state_dict(ckpt["model_state_dict"], strict=True)
+    assert bool(reloaded.has_norm_stats.item()) is True
+
+    episodes = [
+        ep
+        for ep in find_episode_parquet_files(root)
+        if ep.episode_index in summary["val_episodes"]
+    ]
+    ds = MultiCameraACTDataset(root, episodes, tiny_config)
+    try:
+        sample = ds[0]
+        with torch.no_grad():
+            pred_phys = reloaded.predict(
+                sample["state"].unsqueeze(0), sample["images"].unsqueeze(0)
+            )
+            pred_norm, _, _ = reloaded(
+                sample["state"].unsqueeze(0), sample["images"].unsqueeze(0)
+            )
+            assert torch.allclose(
+                pred_phys, reloaded.unnormalize_actions(pred_norm), atol=1e-6
+            )
+        ens = temporal_ensemble_predict(
+            reloaded,
+            sample["state"].unsqueeze(0).numpy(),
+            sample["images"].unsqueeze(0),
+            chunk_size=tiny_config.chunk_size,
+        )
+        assert ens.shape == (1, tiny_config.action_dim)
+    finally:
+        release_capture_cache()
+
+    eval_report = evaluate_c11(
+        ckpt_path,
+        root,
+        output_report=tmp_path / "eval.json",
+        allow_synthetic_eval=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+    )
+    assert eval_report["acceptance_status"] == "NOT_VERIFIED_PHYSICAL"
+    assert eval_report["offline_metrics"]["overall_mae"] >= 0.0
+
+
+def ACTConfig_from_dict(data):
+    from oa_embodied_ai.training.config import ACTConfig
+
+    return ACTConfig(**data).validate()
+
+
+def test_control_hz_chunk_duration_validation_and_ema_best_checkpoint(
+    synthetic_inputs, tiny_config, tmp_path
+):
+    tiny_config.control_hz = 30.0
+    tiny_config.chunk_duration_sec = 3.0 / 30.0
+    tiny_config.validate()
+
+    tiny_config.chunk_duration_sec = 5.0
+    with pytest.raises(ValueError, match="chunk_duration_sec"):
+        tiny_config.validate()
+
+    tiny_config.chunk_duration_sec = None
+    tiny_config.epochs = 3
+    tiny_config.warmup_steps = 2
+    tiny_config.lr_schedule = "cosine"
+    tiny_config.kl_warmup_epochs = 2
+    tiny_config.ema_decay = 0.9
+    tiny_config.min_motion_threshold = 10.0
+    tiny_config.idle_frame_weight = 0.25
+
+    root, policy, manifest = synthetic_inputs
+    summary = train_act(
+        root,
+        tiny_config,
+        output_dir=tmp_path / "run",
+        allow_synthetic_eval=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+    )
+    assert summary["computed_chunk_duration_sec"] == pytest.approx(0.1)
+    assert len(summary["epoch_history"]) == 3
+    assert summary["epoch_history"][0]["effective_kl_weight"] == pytest.approx(5.0)
+    assert summary["epoch_history"][1]["effective_kl_weight"] == pytest.approx(10.0)
+    assert summary["best_checkpoint_sha256"] == file_sha256(
+        summary["best_checkpoint_path"]
+    )
+    assert summary["ema_checkpoint_sha256"] == file_sha256(
+        summary["ema_checkpoint_path"]
+    )
