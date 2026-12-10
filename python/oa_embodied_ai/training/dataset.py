@@ -4,10 +4,10 @@
 Ingests LeRobotDataset v3.0 format:
   - Parquet state and action tables
   - 4 canonical C9 camera video streams:
-    * observation.images.head (720x1280)
-    * observation.images.base (480x640)
     * observation.images.camera_wrist_left (480x640)
     * observation.images.camera_wrist_right (480x640)
+    * observation.images.head (720x1280)
+    * observation.images.base (480x640)
 Applies ImageNet normalization and temporal chunking (K=100).
 """
 
@@ -30,6 +30,7 @@ from torch.utils.data import Dataset
 from ..dataset_qa.episode import inside, native_metadata, read_rows
 from ..dataset_qa.strict_io import load_data
 from ..dataset_qa.video import PROBE_ENTRIES, segment_positions
+from .config import ACCEPTED_C9_16DOF_UNITS
 
 LOG = logging.getLogger("oa-c11-dataset")
 
@@ -160,9 +161,15 @@ def _resolve_feature_unit(descriptor: dict[str, Any], *, profile: str) -> str:
                 f"16-channel profile requires uniform units, got {sorted(unique_units)}"
             )
         unit = next(iter(unique_units))
-        if unit not in SUPPORTED_ANGLE_UNITS:
+        if unit not in ACCEPTED_C9_16DOF_UNITS:
+            if unit == "radian":
+                raise ValueError(
+                    "16-channel C9 profile currently accepts only 'degree' units "
+                    "(got 'radian'); canonical radians remain gated on "
+                    "openamrobot-interfaces#42 (still Proposed)"
+                )
             raise ValueError(
-                f"16-channel profile requires 'degree' or 'radian' units, got {unit!r}"
+                f"16-channel C9 profile requires one of {ACCEPTED_C9_16DOF_UNITS}, got {unit!r}"
             )
         return unit
     if len(unique_units) == 1:

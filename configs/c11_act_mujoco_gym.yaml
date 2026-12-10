@@ -40,10 +40,10 @@ model:
   spatial_tokens: true
   image_size: [224, 224]
   camera_keys:
-    - "observation.images.head"
-    - "observation.images.base"
     - "observation.images.camera_wrist_left"
     - "observation.images.camera_wrist_right"
+    - "observation.images.head"
+    - "observation.images.base"
 
   # State/action parameterization & modular head
   state_history_steps: 1
@@ -101,6 +101,11 @@ loss:
 
 preflight_gate:
   # Informational only: the CLI always enforces fresh canonical C10 QA.
+  # RC.2 Virtual AI Gym runs (AG03/AG04 -> AG06) use the single existing C10 QA
+  # path by invoking `oa-c11-train --allow-synthetic-eval`. Checkpoints and
+  # model cards retain acceptance_status='NOT_VERIFIED_PHYSICAL' and
+  # production_acceptance='NOT_VERIFIED'. No separate synthetic QA policy is
+  # added for RC.2.
   mandatory: true
   gate_source: "dataset_qa"
   require_source_profile: "SYNTHETIC"

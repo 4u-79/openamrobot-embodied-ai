@@ -13,7 +13,7 @@ import torch
 from .action_guard import ActionGuardConfig, BoundedActionFilter, FilteredActionResult
 from .config import ACTConfig
 from .inputs import file_sha256
-from .model import ACTPolicy
+from .model import ACTPolicy, align_camera_state_dict
 
 
 class ACTInferenceSession:
@@ -113,11 +113,15 @@ class ACTInferenceSession:
                 )
 
         checkpoint = torch.load(ckpt_path, map_location=device, weights_only=True)
+        raw_camera_keys = list(checkpoint["config"].get("camera_keys", []))
         cfg = ACTConfig(**checkpoint["config"])
         cfg.device = device
         cfg.validate()
         policy = ACTPolicy(cfg, load_pretrained_weights=False).to(device)
-        policy.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        aligned_sd = align_camera_state_dict(
+            checkpoint["model_state_dict"], raw_camera_keys, cfg.camera_keys
+        )
+        policy.load_state_dict(aligned_sd, strict=True)
         ckpt_action_unit = checkpoint.get("action_unit")
         if ckpt_action_unit in ("degree", "radian") and policy.angle_unit is None:
             policy.set_angle_unit(ckpt_action_unit)
@@ -180,7 +184,7 @@ class ACTInferenceSession:
     def step(
         self,
         state: np.ndarray | torch.Tensor,
-        images: torch.Tensor,
+        images: torch.Tensor | dict[str, torch.Tensor],
         *,
         image_token_key: Any = None,
         observation_age_sec: float = 0.0,
@@ -191,6 +195,27 @@ class ACTInferenceSession:
         """Advance one control tick, querying the policy every query_stride steps."""
         state_tensor, current_state = self._prepare_state_tensor(state)
         t = self._step_index
+
+        if isinstance(images, dict):
+            expected_keys = list(self.config.camera_keys)
+            if set(images.keys()) != set(expected_keys):
+                raise ValueError(
+                    f"Expected camera dict keys {expected_keys}, got {sorted(images.keys())}"
+                )
+            per_cam: list[torch.Tensor] = []
+            for key in expected_keys:
+                frame = images[key]
+                if not isinstance(frame, torch.Tensor):
+                    raise TypeError(f"Camera {key!r} image must be a torch.Tensor")
+                if frame.ndim == 3:
+                    per_cam.append(frame)
+                elif frame.ndim == 4 and frame.shape[0] == 1:
+                    per_cam.append(frame.squeeze(0))
+                else:
+                    raise ValueError(
+                        f"Expected camera {key!r} tensor of shape (3, H, W) or (1, 3, H, W), got {tuple(frame.shape)}"
+                    )
+            images = torch.stack(per_cam, dim=0)
 
         if t % self.query_stride == 0:
             if images.ndim == 4:

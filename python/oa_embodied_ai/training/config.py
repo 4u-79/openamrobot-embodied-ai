@@ -9,6 +9,7 @@ Supports:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,11 +46,35 @@ LEROBOT_16DOF_CHANNELS: list[str] = [
 ]
 
 CANONICAL_CAMERA_KEYS: list[str] = [
-    "observation.images.head",
-    "observation.images.base",
     "observation.images.camera_wrist_left",
     "observation.images.camera_wrist_right",
+    "observation.images.head",
+    "observation.images.base",
 ]
+
+# openamrobot-interfaces#42 (canonical radians) is still Proposed; keep the
+# 16-DOF C9 profile gated to degrees until #42 is accepted.
+ACCEPTED_C9_16DOF_UNITS: tuple[str, ...] = ("degree",)
+
+
+def canonicalize_camera_keys(
+    keys: Sequence[str], *, allowed_keys: Sequence[str] = CANONICAL_CAMERA_KEYS
+) -> list[str]:
+    """Validate camera keys as a non-empty unique subset of allowed_keys in canonical order."""
+    if isinstance(keys, (str, bytes)) or not isinstance(keys, Sequence) or not keys:
+        raise ValueError(
+            "camera_keys must be a non-empty sequence of canonical camera key strings"
+        )
+    if any(not isinstance(k, str) for k in keys):
+        raise ValueError("camera_keys entries must be strings")
+    if len(set(keys)) != len(keys):
+        raise ValueError("Duplicate camera keys are not allowed")
+    key_set = set(keys)
+    allowed_set = set(allowed_keys)
+    if not key_set <= allowed_set:
+        unknown = sorted(key_set - allowed_set)
+        raise ValueError(f"Unknown camera keys: {unknown}")
+    return [k for k in allowed_keys if k in key_set]
 
 
 @dataclass
@@ -164,18 +189,22 @@ class ACTConfig:
             raise ValueError("Unsupported profile/dimension mix; no padding or slicing")
         if self.channel_names != expected:
             raise ValueError("Channel names/order differ from the selected profile")
-        if (
-            not self.expected_camera_keys
-            or len(set(self.expected_camera_keys)) != len(self.expected_camera_keys)
-            or not set(self.expected_camera_keys) <= set(CANONICAL_CAMERA_KEYS)
-            or [k for k in CANONICAL_CAMERA_KEYS if k in self.expected_camera_keys]
-            != list(self.expected_camera_keys)
-        ):
-            raise ValueError("Invalid expected_camera_keys declaration")
-        if self.camera_keys != self.expected_camera_keys:
+        try:
+            canonical_expected = canonicalize_camera_keys(self.expected_camera_keys)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid expected_camera_keys declaration: {exc}"
+            ) from exc
+        try:
+            canonical_cameras = canonicalize_camera_keys(self.camera_keys)
+        except ValueError as exc:
+            raise ValueError(f"Invalid camera_keys declaration: {exc}") from exc
+        if canonical_cameras != canonical_expected:
             raise ValueError(
                 "Camera keys/order differ from the selected profile declaration"
             )
+        self.expected_camera_keys = canonical_expected
+        self.camera_keys = canonical_cameras
         if type(self.spatial_tokens) is not bool:
             raise ValueError("spatial_tokens must be a boolean")
         if self.vision_backbone != "resnet18":
@@ -379,6 +408,16 @@ class ACTConfig:
             raise ValueError("kinematic_chain_spec must be a dict or None")
         if self.angle_unit is not None and self.angle_unit not in ("degree", "radian"):
             raise ValueError("angle_unit must be 'degree', 'radian', or None")
+        if (
+            self.profile == "lerobot-v0.6.1-bi-openarm-position"
+            and self.angle_unit is not None
+            and self.angle_unit not in ACCEPTED_C9_16DOF_UNITS
+        ):
+            raise ValueError(
+                f"16-channel C9 profile currently accepts only {ACCEPTED_C9_16DOF_UNITS} "
+                f"(got {self.angle_unit!r}); canonical radians remain gated on "
+                "openamrobot-interfaces#42 (still Proposed)"
+            )
 
         if self.action_head not in ("cvae_transformer", "flow_matching"):
             raise ValueError(

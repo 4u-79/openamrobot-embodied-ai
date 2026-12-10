@@ -22,7 +22,7 @@ import torch
 from oa_embodied_ai.training.config import ACTConfig
 from oa_embodied_ai.training.evidence import execution_provenance
 from oa_embodied_ai.training.inputs import file_sha256
-from oa_embodied_ai.training.model import ACTPolicy
+from oa_embodied_ai.training.model import ACTPolicy, align_camera_state_dict
 from torch import nn
 
 
@@ -82,12 +82,16 @@ def export_policy_bundle(
 
     ckpt_sha256 = _verify_checkpoint_digest(checkpoint_path, expected_sha256)
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+    raw_camera_keys = list(checkpoint["config"].get("camera_keys", []))
     cfg = ACTConfig(**checkpoint["config"])
     cfg.device = device
     cfg.validate()
 
     policy = ACTPolicy(cfg, load_pretrained_weights=False).to(device)
-    policy.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    aligned_sd = align_camera_state_dict(
+        checkpoint["model_state_dict"], raw_camera_keys, cfg.camera_keys
+    )
+    policy.load_state_dict(aligned_sd, strict=True)
     ckpt_action_unit = checkpoint.get("action_unit")
     if ckpt_action_unit in ("degree", "radian") and policy.angle_unit is None:
         policy.set_angle_unit(ckpt_action_unit)

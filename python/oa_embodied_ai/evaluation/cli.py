@@ -17,7 +17,7 @@ from ..training.evidence import (
 )
 from ..training.gate import TrainingBlockedError, verify_training_gate
 from ..training.inputs import assert_unchanged, bound_snapshot, file_sha256, json_sha256
-from ..training.model import ACTPolicy
+from ..training.model import ACTPolicy, align_camera_state_dict
 from .offline_eval import run_offline_eval
 from .rollout_eval import run_rollout_eval
 
@@ -60,6 +60,7 @@ def evaluate_c11(
         )
         checkpoint_hash = file_sha256(checkpoint_path)
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
+        raw_camera_keys = list(checkpoint["config"].get("camera_keys", []))
         cfg = ACTConfig(**checkpoint["config"])
         cfg.device = device
         cfg.validate()
@@ -98,7 +99,10 @@ def evaluate_c11(
         ckpt_action_unit = checkpoint.get("action_unit")
         ckpt_codebase_version = checkpoint.get("dataset_codebase_version")
         policy = ACTPolicy(cfg, load_pretrained_weights=False).to(device)
-        policy.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        aligned_sd = align_camera_state_dict(
+            checkpoint["model_state_dict"], raw_camera_keys, cfg.camera_keys
+        )
+        policy.load_state_dict(aligned_sd, strict=True)
         if ckpt_action_unit in ("degree", "radian") and policy.angle_unit is None:
             policy.set_angle_unit(ckpt_action_unit)
         policy.eval()

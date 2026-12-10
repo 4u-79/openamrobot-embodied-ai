@@ -66,7 +66,7 @@ def test_unversioned_alias_and_distinct_full_body_profile_are_rejected(profile):
         ("state_dim", 19),
         ("action_dim", 19),
         ("channel_names", ["alias"] * 16),
-        ("camera_keys", CANONICAL_CAMERA_KEYS[::-1]),
+        ("camera_keys", ["observation.images.head", "observation.images.head"]),
         ("camera_keys", ["observation.images.camera_scene"] * 4),
         ("chunk_size", 0),
         ("eval_split", 0),

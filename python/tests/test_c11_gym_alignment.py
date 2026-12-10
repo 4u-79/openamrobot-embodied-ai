@@ -19,7 +19,15 @@ from c10_fixture import CAMERAS, fixture, write_dataset
 from oa_embodied_ai.evaluation.cli import evaluate_c11
 from oa_embodied_ai.evaluation.offline_eval import run_offline_eval
 from oa_embodied_ai.training.cli import train_act
-from oa_embodied_ai.training.config import ACTConfig, load_config, save_config
+from oa_embodied_ai.training.config import (
+    ACCEPTED_C9_16DOF_UNITS,
+    CANONICAL_CAMERA_KEYS,
+    ACTConfig,
+    canonicalize_camera_keys,
+    get_profile_config,
+    load_config,
+    save_config,
+)
 from oa_embodied_ai.training.dataset import (
     MultiCameraACTDataset,
     compute_channel_normalization_stats,
@@ -28,7 +36,7 @@ from oa_embodied_ai.training.dataset import (
 )
 from oa_embodied_ai.training.gate import TrainingBlockedError
 from oa_embodied_ai.training.inputs import file_sha256, inventory
-from oa_embodied_ai.training.model import ACTPolicy
+from oa_embodied_ai.training.model import ACTPolicy, align_camera_state_dict
 from oa_embodied_ai.training.runtime import ACTInferenceSession
 
 
@@ -71,7 +79,7 @@ def _set_fixture_units(
 
 
 def _build_v3_multi_episode_dataset(
-    root: Path, *, num_episodes: int = 3, ep_len: int = 4, unit: str = "radian"
+    root: Path, *, num_episodes: int = 3, ep_len: int = 4, unit: str = "degree"
 ):
     sidecar, native, policy = fixture()
     info = native["info"]
@@ -274,13 +282,14 @@ def _build_v3_multi_episode_dataset(
     return root, policy_path, manifest_path
 
 
-def test_16dof_dataset_accepts_radian_and_degree_units_and_fails_closed(
+def test_16dof_dataset_gates_radians_on_interfaces42_and_accepts_degree(
     synthetic_inputs, tiny_config
 ):
     root, policy, _ = synthetic_inputs
     episodes = find_episode_parquet_files(root)
 
-    # 1. Default synthetic fixture uses degree
+    # 1. Default synthetic fixture uses degree and passes ACCEPTED_C9_16DOF_UNITS
+    assert ACCEPTED_C9_16DOF_UNITS == ("degree",)
     ds_deg = MultiCameraACTDataset(root, episodes, tiny_config)
     try:
         assert ds_deg.state_unit == "degree"
@@ -290,34 +299,32 @@ def test_16dof_dataset_accepts_radian_and_degree_units_and_fails_closed(
     finally:
         release_capture_cache()
 
-    # 2. Switch sidecar + policy to radian (interfaces #42 readiness)
+    # 2. Switch sidecar + policy to radian -> fails closed while interfaces#42 is Proposed
     _set_fixture_units(root, policy, "radian", "radian")
-    ds_rad = MultiCameraACTDataset(root, episodes, tiny_config)
-    try:
-        assert ds_rad.state_unit == "radian"
-        assert ds_rad.action_unit == "radian"
-    finally:
-        release_capture_cache()
-
-    # 3. Conflicting cfg.angle_unit fails closed
-    tiny_config.angle_unit = "degree"
-    with pytest.raises(ValueError, match="conflicts with dataset unit"):
+    with pytest.raises(ValueError, match="openamrobot-interfaces#42"):
         MultiCameraACTDataset(root, episodes, tiny_config)
+
+    # 3. 16-DOF ACTConfig rejects angle_unit='radian', accepts 'degree'/None;
+    #    19-DOF historical profile still permits 'radian'.
+    tiny_config.angle_unit = "degree"
+    assert ACTConfig(**tiny_config.to_dict()).validate().angle_unit == "degree"
+    tiny_config.angle_unit = "radian"
+    with pytest.raises(ValueError, match="openamrobot-interfaces#42"):
+        tiny_config.validate()
     tiny_config.angle_unit = None
 
-    # 4. Inconsistent units across episodes fail closed
-    _set_fixture_units(root, policy, "degree", "degree", episodes={1})
-    with pytest.raises(ValueError, match="Inconsistent units across episodes"):
+    cfg_19 = get_profile_config("openamrobot-fixed-mast-19dof")
+    cfg_19.angle_unit = "radian"
+    assert cfg_19.validate().angle_unit == "radian"
+
+    # 4. Mismatched state_unit vs action_unit fails closed
+    _set_fixture_units(root, policy, "degree", "radian")
+    with pytest.raises(ValueError, match="openamrobot-interfaces#42"):
         MultiCameraACTDataset(root, episodes, tiny_config)
 
-    # 5. Mismatched state_unit vs action_unit fails closed
-    _set_fixture_units(root, policy, "radian", "degree")
-    with pytest.raises(ValueError, match="mismatched state_unit"):
-        MultiCameraACTDataset(root, episodes, tiny_config)
-
-    # 6. Unknown unit fails closed
+    # 5. Unknown unit fails closed
     _set_fixture_units(root, policy, "meter", "meter")
-    with pytest.raises(ValueError, match="requires 'degree' or 'radian'"):
+    with pytest.raises(ValueError, match="requires one of"):
         MultiCameraACTDataset(root, episodes, tiny_config)
 
 
@@ -343,25 +350,28 @@ def test_fk_loss_uses_data_driven_angle_unit_and_fails_without_unit(tiny_config)
     # 0.5 rad != 0.5 deg -> FK positions differ substantially
     assert not torch.allclose(loss_rad, loss_deg)
 
-    # Round-trip angle_unit in ACTConfig YAML
-    tiny_config.angle_unit = "radian"
+    # Round-trip valid angle_unit='degree' on 16-DOF; reject 'radian' until interfaces#42
+    tiny_config.angle_unit = "degree"
     cfg_rt = ACTConfig(**tiny_config.to_dict()).validate()
-    assert cfg_rt.angle_unit == "radian"
+    assert cfg_rt.angle_unit == "degree"
+    tiny_config.angle_unit = "radian"
+    with pytest.raises(ValueError, match="openamrobot-interfaces#42"):
+        ACTConfig(**tiny_config.to_dict()).validate()
 
 
 def test_checkpoint_unit_metadata_roundtrip_and_eval_unit_mismatch_block(
     synthetic_inputs, tiny_config, rebind, tmp_path
 ):
     root, policy, manifest = synthetic_inputs
-    _set_fixture_units(root, policy, "radian", "radian")
+    _set_fixture_units(root, policy, "degree", "degree")
     rebind((root, policy, manifest))
 
     cfg_path = tmp_path / "cfg.yaml"
-    tiny_config.angle_unit = "radian"
+    tiny_config.angle_unit = "degree"
     save_config(tiny_config, cfg_path)
     assert load_config(cfg_path).to_dict() == tiny_config.to_dict()
 
-    run_dir = tmp_path / "train_rad"
+    run_dir = tmp_path / "train_deg"
     summary = train_act(
         root,
         tiny_config,
@@ -371,39 +381,38 @@ def test_checkpoint_unit_metadata_roundtrip_and_eval_unit_mismatch_block(
         input_manifest_path=manifest,
         policy_path=policy,
     )
-    assert summary["state_unit"] == "radian"
-    assert summary["action_unit"] == "radian"
+    assert summary["state_unit"] == "degree"
+    assert summary["action_unit"] == "degree"
     assert summary["dataset_codebase_version"] == "v3.0"
 
     ckpt = torch.load(summary["checkpoint_path"], map_location="cpu", weights_only=True)
-    assert ckpt["state_unit"] == "radian"
-    assert ckpt["action_unit"] == "radian"
+    assert ckpt["state_unit"] == "degree"
+    assert ckpt["action_unit"] == "degree"
     assert ckpt["dataset_codebase_version"] == "v3.0"
 
     card = json.loads((run_dir / "model_card.json").read_text(encoding="utf-8"))
-    assert card["provenance"]["state_unit"] == "radian"
-    assert card["provenance"]["action_unit"] == "radian"
+    assert card["provenance"]["state_unit"] == "degree"
+    assert card["provenance"]["action_unit"] == "degree"
     assert card["provenance"]["dataset_codebase_version"] == "v3.0"
-    assert "radian" in (run_dir / "model_card.md").read_text(encoding="utf-8")
+    assert "degree" in (run_dir / "model_card.md").read_text(encoding="utf-8")
 
     session = ACTInferenceSession.from_checkpoint(summary["checkpoint_path"])
-    assert session.state_unit == "radian"
-    assert session.action_unit == "radian"
+    assert session.state_unit == "degree"
+    assert session.action_unit == "degree"
     assert session.dataset_codebase_version == "v3.0"
 
     export_bundle = _load_export_policy_bundle()
     export_manifest = export_bundle(
         Path(summary["checkpoint_path"]), tmp_path / "export"
     )
-    assert export_manifest["state_unit"] == "radian"
-    assert export_manifest["action_unit"] == "radian"
+    assert export_manifest["state_unit"] == "degree"
+    assert export_manifest["action_unit"] == "degree"
     assert export_manifest["dataset_codebase_version"] == "v3.0"
 
-    # Mutate dataset unit back to degree while trying to evaluate the radian checkpoint -> fail closed
-    _set_fixture_units(root, policy, "degree", "degree")
-    rebind((root, policy, manifest))
-    # Clear angle_unit from checkpoint config in a copied ckpt so evaluation reaches unit-consistency check
+    # Tamper checkpoint metadata to declare radian while evaluating against degree dataset -> fail closed
     bad_ckpt = dict(ckpt)
+    bad_ckpt["state_unit"] = "radian"
+    bad_ckpt["action_unit"] = "radian"
     bad_ckpt["config"] = {**ckpt["config"], "angle_unit": None}
     bad_ckpt["gate_evidence"]["input_manifest"] = json.loads(
         manifest.read_text(encoding="utf-8")
@@ -426,7 +435,7 @@ def test_v3_multi_episode_shared_parquet_isolation_normalization_and_eval(
     tiny_config, tmp_path
 ):
     root, _, _ = _build_v3_multi_episode_dataset(
-        tmp_path / "v3_ds", num_episodes=3, ep_len=4, unit="radian"
+        tmp_path / "v3_ds", num_episodes=3, ep_len=4, unit="degree"
     )
     tiny_config.chunk_size = 3
     tiny_config.state_history_steps = 2
@@ -472,11 +481,11 @@ def test_v3_multi_episode_shared_parquet_isolation_normalization_and_eval(
             root,
             episodes[2:],
             tiny_config,
-            expected_state_unit="radian",
-            expected_action_unit="radian",
+            expected_state_unit="degree",
+            expected_action_unit="degree",
         )
         assert eval_res["dataset_metadata"]["dataset_codebase_version"] == "v3.0"
-        assert eval_res["dataset_metadata"]["action_unit"] == "radian"
+        assert eval_res["dataset_metadata"]["action_unit"] == "degree"
     finally:
         release_capture_cache()
 
@@ -594,3 +603,135 @@ def test_offline_backbone_guard_and_zero_downloads_on_reload_session_export(
         assert export_manifest["parity"]["passed"] is True
 
     assert seen_weights == [None, None, None]
+
+
+def test_c9_camera_order_canonicalization_and_view_alignment(
+    synthetic_inputs, tiny_config, tmp_path
+):
+    assert CANONICAL_CAMERA_KEYS == [
+        "observation.images.camera_wrist_left",
+        "observation.images.camera_wrist_right",
+        "observation.images.head",
+        "observation.images.base",
+    ]
+
+    repo_root = Path(__file__).resolve().parents[2]
+    gym_yaml = repo_root / "configs" / "c11_act_mujoco_gym.yaml"
+    gym_cfg = load_config(gym_yaml)
+    assert gym_cfg.camera_keys == CANONICAL_CAMERA_KEYS
+    gym_text = gym_yaml.read_text(encoding="utf-8")
+    assert "--allow-synthetic-eval" in gym_text
+    assert "NOT_VERIFIED_PHYSICAL" in gym_text
+
+    legacy_order = [
+        "observation.images.head",
+        "observation.images.base",
+        "observation.images.camera_wrist_left",
+        "observation.images.camera_wrist_right",
+    ]
+    assert canonicalize_camera_keys(legacy_order) == CANONICAL_CAMERA_KEYS
+
+    # Valid non-empty subset in reverse order canonicalizes deterministically
+    subset_rev = ["observation.images.base", "observation.images.camera_wrist_left"]
+    assert canonicalize_camera_keys(subset_rev) == [
+        "observation.images.camera_wrist_left",
+        "observation.images.base",
+    ]
+
+    # Fail-closed invalid camera lists
+    with pytest.raises(ValueError, match="non-empty"):
+        canonicalize_camera_keys([])
+    with pytest.raises(ValueError, match="non-empty"):
+        canonicalize_camera_keys("observation.images.head")
+    with pytest.raises(ValueError, match="Duplicate"):
+        canonicalize_camera_keys(["observation.images.head", "observation.images.head"])
+    with pytest.raises(ValueError, match="Unknown camera keys"):
+        canonicalize_camera_keys(["observation.images.camera_scene"])
+
+    # Two configs initialized with C9 order vs legacy order produce identical
+    # canonicalized keys and identical policy predictions under identical seeds
+    cfg_c9 = ACTConfig(
+        **{
+            **tiny_config.to_dict(),
+            "camera_keys": list(CANONICAL_CAMERA_KEYS),
+            "expected_camera_keys": list(CANONICAL_CAMERA_KEYS),
+        }
+    ).validate()
+    cfg_legacy = ACTConfig(
+        **{
+            **tiny_config.to_dict(),
+            "camera_keys": list(legacy_order),
+            "expected_camera_keys": list(legacy_order),
+        }
+    ).validate()
+    assert cfg_c9.camera_keys == cfg_legacy.camera_keys == CANONICAL_CAMERA_KEYS
+
+    # Missing required camera vs expected_camera_keys fails closed
+    cfg_missing = ACTConfig(
+        **{
+            **tiny_config.to_dict(),
+            "camera_keys": list(CANONICAL_CAMERA_KEYS[:2]),
+            "expected_camera_keys": list(CANONICAL_CAMERA_KEYS),
+        }
+    )
+    with pytest.raises(ValueError, match="differ from"):
+        cfg_missing.validate()
+
+    torch.manual_seed(123)
+    model_c9 = ACTPolicy(cfg_c9).eval()
+    torch.manual_seed(123)
+    model_legacy = ACTPolicy(cfg_legacy).eval()
+
+    root, _, _ = synthetic_inputs
+    episodes = find_episode_parquet_files(root)
+    ds_c9 = MultiCameraACTDataset(root, episodes, cfg_c9)
+    ds_legacy = MultiCameraACTDataset(root, episodes, cfg_legacy)
+    try:
+        sample_c9 = ds_c9[0]
+        sample_legacy = ds_legacy[0]
+        with torch.no_grad():
+            pred_c9 = model_c9.predict(
+                sample_c9["state"].unsqueeze(0), sample_c9["images"].unsqueeze(0)
+            )
+            pred_legacy = model_legacy.predict(
+                sample_legacy["state"].unsqueeze(0),
+                sample_legacy["images"].unsqueeze(0),
+            )
+        assert torch.equal(pred_c9, pred_legacy)
+    finally:
+        release_capture_cache()
+
+    # ACTInferenceSession.step accepts camera dicts in any key order and fails closed on missing/extra keys
+    session = ACTInferenceSession(model_c9, cfg_c9)
+    cam_tensors = {
+        key: sample_c9["images"][i] for i, key in enumerate(CANONICAL_CAMERA_KEYS)
+    }
+    legacy_dict = {key: cam_tensors[key] for key in legacy_order}
+    out_tensor = session.step(sample_c9["state"].numpy(), sample_c9["images"])
+    session.reset()
+    out_dict = session.step(sample_c9["state"].numpy(), legacy_dict)
+    assert torch.allclose(torch.from_numpy(out_tensor), torch.from_numpy(out_dict))
+
+    with pytest.raises(ValueError, match="Expected camera dict keys"):
+        session.step(
+            sample_c9["state"].numpy(),
+            {"observation.images.head": cam_tensors["observation.images.head"]},
+        )
+    with pytest.raises(ValueError, match="Expected camera dict keys"):
+        session.step(
+            sample_c9["state"].numpy(),
+            {
+                **legacy_dict,
+                "observation.images.extra": cam_tensors["observation.images.head"],
+            },
+        )
+
+    # Checkpoint with legacy-ordered camera_identity aligns to C9 order on reload
+    legacy_cam_id = model_c9.camera_identity.detach().clone()
+    perm_to_legacy = [CANONICAL_CAMERA_KEYS.index(k) for k in legacy_order]
+    reordered_sd = dict(model_c9.state_dict())
+    reordered_sd["camera_identity"] = legacy_cam_id[:, perm_to_legacy, :].clone()
+    aligned_sd = align_camera_state_dict(
+        reordered_sd, legacy_order, CANONICAL_CAMERA_KEYS
+    )
+    assert torch.equal(aligned_sd["camera_identity"], legacy_cam_id)

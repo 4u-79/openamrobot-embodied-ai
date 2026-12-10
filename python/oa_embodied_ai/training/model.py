@@ -10,6 +10,7 @@ Resolves C10->C11 handoff findings:
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import torch
@@ -361,6 +362,26 @@ def build_action_head(config: ACTConfig, state_input_dim: int) -> ActionHead:
     raise ValueError(f"Unknown action_head: {config.action_head}")
 
 
+def align_camera_state_dict(
+    state_dict: dict[str, Any],
+    source_camera_keys: Sequence[str] | None,
+    target_camera_keys: Sequence[str],
+) -> dict[str, Any]:
+    """Permute camera_identity when checkpoint camera_keys are in a different valid order."""
+    if not source_camera_keys:
+        return state_dict
+    src = list(source_camera_keys)
+    dst = list(target_camera_keys)
+    if src == dst or len(src) != len(dst) or set(src) != set(dst):
+        return state_dict
+    if "camera_identity" not in state_dict:
+        return state_dict
+    perm = [src.index(k) for k in dst]
+    remapped = dict(state_dict)
+    remapped["camera_identity"] = state_dict["camera_identity"][:, perm, :].clone()
+    return remapped
+
+
 class ACTPolicy(nn.Module):
     """Custom visual ACT-like policy; upstream LeRobot compatibility unverified."""
 
@@ -377,6 +398,7 @@ class ACTPolicy(nn.Module):
         self.action_dim = config.action_dim
         self.latent_dim = config.latent_dim
         self.d_model = config.d_model
+        self.camera_keys: tuple[str, ...] = tuple(config.camera_keys)
         self.num_cameras = len(config.camera_keys)
         self.angle_unit: str | None = config.angle_unit
 
