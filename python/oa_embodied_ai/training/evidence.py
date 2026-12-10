@@ -79,6 +79,9 @@ def build_model_card(
     training_metrics: dict[str, Any] | None = None,
     offline_metrics: dict[str, Any] | None = None,
     robot_configuration_hash: str | None = None,
+    state_unit: str | None = None,
+    action_unit: str | None = None,
+    dataset_codebase_version: str | None = None,
 ) -> dict[str, Any]:
     """Assemble an auditable C11 model card with explicit NOT_VERIFIED boundaries."""
     manifest = gate_evidence.get("input_manifest", {})
@@ -90,9 +93,12 @@ def build_model_card(
             "input_manifest_sha256": gate_evidence.get("input_manifest_sha256"),
             "dataset_id": manifest.get("dataset_id"),
             "dataset_revision": manifest.get("dataset_revision"),
+            "dataset_codebase_version": dataset_codebase_version,
             "robot_configuration_hash": robot_configuration_hash,
             "profile": config.get("profile"),
             "schema_revision": config.get("schema_revision"),
+            "state_unit": state_unit,
+            "action_unit": action_unit,
             "expected_camera_keys": config.get("expected_camera_keys"),
             "control_hz": config.get("control_hz"),
             "action_mode": config.get("action_mode"),
@@ -141,6 +147,8 @@ def write_model_card(output_dir: Path, card: dict[str, Any]) -> tuple[Path, Path
         f"- **Production Acceptance:** `{gov['production_acceptance']}`",
         f"- **Closed-Loop Rollouts:** `{gov['closed_loop_rollouts']}`",
         f"- **Profile:** `{prov['profile']}` (`{prov['schema_revision']}`)",
+        f"- **Units (`state_unit` / `action_unit`):** `{prov.get('state_unit')}` / `{prov.get('action_unit')}`",
+        f"- **Dataset Codebase Version:** `{prov.get('dataset_codebase_version')}`",
         f"- **Checkpoint SHA-256:** `{prov['checkpoint_sha256']}`",
         f"- **Input Manifest SHA-256:** `{prov['input_manifest_sha256']}`",
         f"- **Robot Configuration Hash:** `{prov['robot_configuration_hash']}`",

@@ -217,6 +217,13 @@ def _train_snapshot(
         normalize_images=config.image_imagenet_norm,
         is_train=False,
     )
+    if (
+        train_dataset.state_unit != val_dataset.state_unit
+        or train_dataset.action_unit != val_dataset.action_unit
+    ):
+        raise TrainingBlockedError(
+            "Training and validation splits declare conflicting physical units"
+        )
     norm_stats_raw = compute_channel_normalization_stats(
         train_dataset,
         eps=config.norm_eps,
@@ -243,6 +250,8 @@ def _train_snapshot(
 
     # 4. Instantiate ACT Policy, differential-LR optimizer, LR scheduler & EMA
     policy = ACTPolicy(config).to(device)
+    if train_dataset.action_unit in ("degree", "radian"):
+        policy.set_angle_unit(train_dataset.action_unit)
     policy.set_normalization_stats(
         norm_stats_raw["state_mean"],
         norm_stats_raw["state_std"],
@@ -496,6 +505,9 @@ def _train_snapshot(
     base_ckpt_meta = {
         "config": config.to_dict(),
         "normalization_stats": norm_stats_serializable,
+        "state_unit": train_dataset.state_unit,
+        "action_unit": train_dataset.action_unit,
+        "dataset_codebase_version": train_dataset.dataset_codebase_version,
         "provenance": provenance,
         "gate_evidence": gate_evidence,
         "train_indices": train_indices,
@@ -608,6 +620,9 @@ def _train_snapshot(
         training_metrics=offline_metrics_summary,
         offline_metrics=None,
         robot_configuration_hash=robot_config_hash,
+        state_unit=train_dataset.state_unit,
+        action_unit=train_dataset.action_unit,
+        dataset_codebase_version=train_dataset.dataset_codebase_version,
     )
     model_card_json_path, _ = write_model_card(output_dir, model_card)
 
@@ -624,6 +639,9 @@ def _train_snapshot(
         "ema_checkpoint_sha256": ema_ckpt_sha256,
         "model_card_path": str(model_card_json_path),
         "dataset_path": str(original_dataset_path),
+        "state_unit": train_dataset.state_unit,
+        "action_unit": train_dataset.action_unit,
+        "dataset_codebase_version": train_dataset.dataset_codebase_version,
         "train_episodes": train_indices,
         "val_episodes": val_indices,
         "train_loss": train_loss_val,

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -92,10 +93,90 @@ class NativeEpisode:
     metadata: dict
 
 
+SUPPORTED_ANGLE_UNITS = ("degree", "radian")
+
+
+def _validate_codebase_version(
+    info: dict[str, Any], episodes: dict[int, dict[str, Any]]
+) -> str | None:
+    """Validate LeRobot dataset format version and v3.0 sharding consistency."""
+    codebase_version = info.get("codebase_version")
+    if codebase_version is not None and (
+        not isinstance(codebase_version, str) or codebase_version != "v3.0"
+    ):
+        raise ValueError(
+            f"Unsupported or mixed dataset codebase_version {codebase_version!r}; "
+            "only 'v3.0' is supported"
+        )
+    data_path = info.get("data_path", "")
+    if codebase_version == "v3.0" and "{episode_index" in data_path:
+        raise ValueError(
+            "Conflicting v3.0 codebase_version with per-episode v2.x data_path template"
+        )
+    if "{file_index" in data_path:
+        for index, episode in episodes.items():
+            chunk_idx = episode.get("data/chunk_index")
+            file_idx = episode.get("data/file_index")
+            if (
+                type(chunk_idx) is not int
+                or chunk_idx < 0
+                or type(file_idx) is not int
+                or file_idx < 0
+            ):
+                raise ValueError(
+                    f"Episode {index} missing valid v3.0 data/chunk_index or data/file_index"
+                )
+            if "dataset_from_index" in episode and "dataset_to_index" in episode:
+                ep_from = episode["dataset_from_index"]
+                ep_to = episode["dataset_to_index"]
+                length = episode.get("length")
+                if (
+                    type(ep_from) is not int
+                    or type(ep_to) is not int
+                    or type(length) is not int
+                    or ep_to - ep_from != length
+                ):
+                    raise ValueError(
+                        f"Episode {index} has inconsistent dataset_from_index/dataset_to_index/length"
+                    )
+    return codebase_version
+
+
+def _resolve_feature_unit(descriptor: dict[str, Any], *, profile: str) -> str:
+    """Resolve and validate declared per-channel physical unit from C9 sidecar descriptor."""
+    dims = descriptor.get("dimensions")
+    if not isinstance(dims, list) or not dims:
+        raise ValueError("Sidecar feature descriptor requires non-empty dimensions")
+    units = []
+    for dim in dims:
+        unit = dim.get("unit") if isinstance(dim, dict) else None
+        if not isinstance(unit, str) or not unit.strip():
+            raise ValueError("Sidecar dimension missing declared physical unit")
+        units.append(unit)
+    unique_units = set(units)
+    if profile == "lerobot-v0.6.1-bi-openarm-position":
+        if len(unique_units) != 1:
+            raise ValueError(
+                f"16-channel profile requires uniform units, got {sorted(unique_units)}"
+            )
+        unit = next(iter(unique_units))
+        if unit not in SUPPORTED_ANGLE_UNITS:
+            raise ValueError(
+                f"16-channel profile requires 'degree' or 'radian' units, got {unit!r}"
+            )
+        return unit
+    if len(unique_units) == 1:
+        unit = next(iter(unique_units))
+        if unit in SUPPORTED_ANGLE_UNITS:
+            return unit
+    return "mixed"
+
+
 def find_episode_parquet_files(dataset_path: Path) -> list[NativeEpisode]:
     """Resolve native data_path and episode metadata, without filename guessing."""
     root = Path(dataset_path).resolve()
     info, _, episodes = native_metadata(root)
+    _validate_codebase_version(info, episodes)
     result = []
     for index, episode in sorted(episodes.items()):
         if type(index) is not int or index < 0:
@@ -336,12 +417,18 @@ class MultiCameraACTDataset(Dataset):
             self.augmenter = AsymmetrySafeAugmenter(config, seed=aug_seed)
         self.samples = []
         self.episodes_data: list[dict[str, Any]] = []
+        self.state_unit: str = ""
+        self.action_unit: str = ""
+        self.dataset_codebase_version: str | None = None
+        self.metadata: dict[str, Any] = {}
         self._load_dataset_index()
         if not self.samples:
             raise ValueError("No samples in selected native episodes")
 
     def _load_dataset_index(self):
         info, _, all_episodes = native_metadata(self.dataset_path)
+        codebase_version = _validate_codebase_version(info, all_episodes)
+        self.dataset_codebase_version = codebase_version
         for key, dim in (
             ("observation.state", self.config.state_dim),
             ("action", self.config.action_dim),
@@ -370,22 +457,45 @@ class MultiCameraACTDataset(Dataset):
             if ep_idx in sidecars_by_index:
                 raise ValueError("Expected one C9 sidecar per selected episode")
             sidecars_by_index[ep_idx] = loaded
+        resolved_state_unit: str | None = None
+        resolved_action_unit: str | None = None
         for episode_ref in self.episode_paths:
             index = episode_ref.episode_index
             episode = all_episodes[index]
             if index not in sidecars_by_index:
                 raise ValueError("Expected one C9 sidecar per selected episode")
             matching = [sidecars_by_index[index]]
+            ep_units: dict[str, str] = {}
             for key in ("observation.state", "action"):
                 descriptor = matching[0]["native_lerobot"]["features"][key]
                 if descriptor["profile"] != self.config.profile:
                     raise ValueError("Sidecar profile differs from configured profile")
-                if self.config.state_dim == 16 and any(
-                    d["unit"] != "degree" for d in descriptor["dimensions"]
-                ):
-                    raise ValueError(
-                        "C9 adapter profile requires degree-valued channels"
-                    )
+                ep_units[key] = _resolve_feature_unit(
+                    descriptor, profile=self.config.profile
+                )
+            ep_state_unit = ep_units["observation.state"]
+            ep_action_unit = ep_units["action"]
+            if ep_state_unit != ep_action_unit:
+                raise ValueError(
+                    f"Episode {index} has mismatched state_unit ({ep_state_unit!r}) "
+                    f"and action_unit ({ep_action_unit!r})"
+                )
+            if resolved_state_unit is not None and ep_state_unit != resolved_state_unit:
+                raise ValueError(
+                    f"Inconsistent units across episodes: {resolved_state_unit!r} vs {ep_state_unit!r}"
+                )
+            if (
+                self.config.angle_unit is not None
+                and ep_state_unit in SUPPORTED_ANGLE_UNITS
+                and self.config.angle_unit != ep_state_unit
+            ):
+                raise ValueError(
+                    f"Configured angle_unit ({self.config.angle_unit!r}) conflicts with "
+                    f"dataset unit ({ep_state_unit!r})"
+                )
+            resolved_state_unit = ep_state_unit
+            resolved_action_unit = ep_action_unit
+
             findings = []
             rows = read_rows(
                 self.dataset_path,
@@ -396,10 +506,34 @@ class MultiCameraACTDataset(Dataset):
             )
             if rows is None or any(status != "PASS" for status in findings):
                 raise ValueError(f"Native data inspection failed for episode {index}")
+            if len(rows) != episode["length"] or any(
+                r.get("episode_index") != index for r in rows
+            ):
+                raise ValueError(
+                    f"Native row count or episode_index mismatch for episode {index}"
+                )
             if [r["frame_index"] for r in rows] != list(range(episode["length"])):
                 raise ValueError(
                     "Native frame order/range differs from episode metadata"
                 )
+            if rows and "timestamp" in rows[0]:
+                timestamps = [r.get("timestamp") for r in rows]
+                if any(
+                    isinstance(ts, bool)
+                    or not isinstance(ts, (int, float))
+                    or not math.isfinite(ts)
+                    for ts in timestamps
+                ):
+                    raise ValueError(
+                        f"Invalid non-finite per-episode timestamp in episode {index}"
+                    )
+                if any(
+                    timestamps[i] >= timestamps[i + 1]
+                    for i in range(len(timestamps) - 1)
+                ):
+                    raise ValueError(
+                        f"Non-monotonic per-episode timestamps in episode {index}"
+                    )
             states = np.asarray(
                 [r["observation.state"] for r in rows], dtype=np.float32
             )
@@ -436,6 +570,15 @@ class MultiCameraACTDataset(Dataset):
                         "video_map": videos,
                     }
                 )
+        self.state_unit = resolved_state_unit or ""
+        self.action_unit = resolved_action_unit or ""
+        self.metadata = {
+            "state_unit": self.state_unit,
+            "action_unit": self.action_unit,
+            "dataset_codebase_version": self.dataset_codebase_version,
+            "profile": self.config.profile,
+            "fps": self.config.fps,
+        }
 
     def __len__(self):
         return len(self.samples)

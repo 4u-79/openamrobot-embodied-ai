@@ -31,6 +31,9 @@ class ACTInferenceSession:
         cache_backbone_features: bool | None = None,
         guard_config: ActionGuardConfig | None = None,
         checkpoint_sha256: str | None = None,
+        state_unit: str | None = None,
+        action_unit: str | None = None,
+        dataset_codebase_version: str | None = None,
     ) -> None:
         config.validate()
         self.model = model.to(device).eval()
@@ -62,6 +65,9 @@ class ACTInferenceSession:
             raise ValueError("ensemble_lambda must be finite and non-negative")
 
         self.checkpoint_sha256 = checkpoint_sha256
+        self.state_unit = state_unit
+        self.action_unit = action_unit
+        self.dataset_codebase_version = dataset_codebase_version
         effective_guard_cfg = guard_config or ActionGuardConfig(
             policy_output_enabled=False,
             joint_lower_limits=config.joint_lower_limits,
@@ -110,8 +116,11 @@ class ACTInferenceSession:
         cfg = ACTConfig(**checkpoint["config"])
         cfg.device = device
         cfg.validate()
-        policy = ACTPolicy(cfg).to(device)
+        policy = ACTPolicy(cfg, load_pretrained_weights=False).to(device)
         policy.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        ckpt_action_unit = checkpoint.get("action_unit")
+        if ckpt_action_unit in ("degree", "radian") and policy.angle_unit is None:
+            policy.set_angle_unit(ckpt_action_unit)
         policy.eval()
         return cls(
             policy,
@@ -123,6 +132,9 @@ class ACTInferenceSession:
             cache_backbone_features=cache_backbone_features,
             guard_config=guard_config,
             checkpoint_sha256=actual_sha256,
+            state_unit=checkpoint.get("state_unit"),
+            action_unit=ckpt_action_unit,
+            dataset_codebase_version=checkpoint.get("dataset_codebase_version"),
         )
 
     def reset(self) -> None:

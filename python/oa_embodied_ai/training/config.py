@@ -130,6 +130,7 @@ class ACTConfig:
     left_arm_joint_indices: list[int] = field(default_factory=list)
     right_arm_joint_indices: list[int] = field(default_factory=list)
     kinematic_chain_spec: dict[str, Any] | None = None
+    angle_unit: str | None = None
 
     # v0.4: Modular action head & offline safety-margin diagnostics
     action_head: str = "cvae_transformer"
@@ -376,6 +377,8 @@ class ACTConfig:
             self.kinematic_chain_spec, dict
         ):
             raise ValueError("kinematic_chain_spec must be a dict or None")
+        if self.angle_unit is not None and self.angle_unit not in ("degree", "radian"):
+            raise ValueError("angle_unit must be 'degree', 'radian', or None")
 
         if self.action_head not in ("cvae_transformer", "flow_matching"):
             raise ValueError(
@@ -537,6 +540,7 @@ def load_config(path: str | Path) -> ACTConfig:
             cfg.right_arm_joint_indices = list(m["right_arm_joint_indices"])
         if "kinematic_chain_spec" in m:
             cfg.kinematic_chain_spec = m["kinematic_chain_spec"]
+        cfg.angle_unit = m.get("angle_unit", cfg.angle_unit)
         cfg.batch_size = t.get("batch_size", cfg.batch_size)
         cfg.lr = t.get("lr", cfg.lr)
         cfg.backbone_lr_scale = t.get("backbone_lr_scale", cfg.backbone_lr_scale)
@@ -639,6 +643,7 @@ def save_config(config: ACTConfig, path: str | Path) -> None:
             "left_arm_joint_indices": config.left_arm_joint_indices,
             "right_arm_joint_indices": config.right_arm_joint_indices,
             "kinematic_chain_spec": config.kinematic_chain_spec,
+            "angle_unit": config.angle_unit,
         },
         "training": {
             "batch_size": config.batch_size,

@@ -94,20 +94,36 @@ def evaluate_c11(
             raise TrainingBlockedError(
                 "Held-out evaluation episodes unavailable; no training fallback"
             )
-        policy = ACTPolicy(cfg).to(device)
+        ckpt_state_unit = checkpoint.get("state_unit")
+        ckpt_action_unit = checkpoint.get("action_unit")
+        ckpt_codebase_version = checkpoint.get("dataset_codebase_version")
+        policy = ACTPolicy(cfg, load_pretrained_weights=False).to(device)
         policy.load_state_dict(checkpoint["model_state_dict"], strict=True)
+        if ckpt_action_unit in ("degree", "radian") and policy.angle_unit is None:
+            policy.set_angle_unit(ckpt_action_unit)
         policy.eval()
-        offline = (
-            run_offline_eval(
-                policy,
-                snapshot,
-                [available[i] for i in selected],
-                cfg,
-                device=device,
-                ensemble_lambda=ensemble_lambda,
+        try:
+            offline = (
+                run_offline_eval(
+                    policy,
+                    snapshot,
+                    [available[i] for i in selected],
+                    cfg,
+                    device=device,
+                    ensemble_lambda=ensemble_lambda,
+                    expected_state_unit=ckpt_state_unit,
+                    expected_action_unit=ckpt_action_unit,
+                )
+                if mode in ("offline", "both")
+                else None
             )
-            if mode in ("offline", "both")
-            else None
+        except ValueError as exc:
+            raise TrainingBlockedError(str(exc)) from exc
+        eval_meta = (offline or {}).get("dataset_metadata", {})
+        resolved_state_unit = eval_meta.get("state_unit") or ckpt_state_unit
+        resolved_action_unit = eval_meta.get("action_unit") or ckpt_action_unit
+        resolved_codebase_version = (
+            eval_meta.get("dataset_codebase_version") or ckpt_codebase_version
         )
         rollout = (
             run_rollout_eval(policy, control_freq_hz=cfg.fps)
@@ -139,6 +155,9 @@ def evaluate_c11(
                 "input_manifest": gate.input_manifest,
                 "c10_report_sha256": gate.report_sha256,
                 "training_provenance": checkpoint["provenance"],
+                "state_unit": resolved_state_unit,
+                "action_unit": resolved_action_unit,
+                "dataset_codebase_version": resolved_codebase_version,
             },
         }
     output_report.parent.mkdir(parents=True, exist_ok=True)
@@ -185,6 +204,9 @@ def evaluate_c11(
             training_metrics=None,
             offline_metrics=offline,
             robot_configuration_hash=robot_config_hash,
+            state_unit=resolved_state_unit,
+            action_unit=resolved_action_unit,
+            dataset_codebase_version=resolved_codebase_version,
         )
         write_model_card(output_report.parent, eval_card)
     return report

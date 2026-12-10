@@ -86,8 +86,11 @@ def export_policy_bundle(
     cfg.device = device
     cfg.validate()
 
-    policy = ACTPolicy(cfg).to(device)
+    policy = ACTPolicy(cfg, load_pretrained_weights=False).to(device)
     policy.load_state_dict(checkpoint["model_state_dict"], strict=True)
+    ckpt_action_unit = checkpoint.get("action_unit")
+    if ckpt_action_unit in ("degree", "radian") and policy.angle_unit is None:
+        policy.set_angle_unit(ckpt_action_unit)
     policy.eval()
 
     wrapper = ACTExportWrapper(policy).to(device).eval()
@@ -177,6 +180,9 @@ def export_policy_bundle(
         "device": device,
         "source_checkpoint_path": str(checkpoint_path),
         "source_checkpoint_sha256": ckpt_sha256,
+        "state_unit": checkpoint.get("state_unit"),
+        "action_unit": ckpt_action_unit,
+        "dataset_codebase_version": checkpoint.get("dataset_codebase_version"),
         "torchscript_path": str(ts_path) if ts_path else None,
         "torchscript_sha256": ts_sha256,
         "onnx_path": str(onnx_path) if onnx_path else None,
@@ -213,6 +219,8 @@ def export_policy_bundle(
         f"- **Acceptance Status:** `{manifest['acceptance_status']}`",
         f"- **Production Acceptance:** `{manifest['production_acceptance']}`",
         f"- **Source Checkpoint SHA-256:** `{ckpt_sha256}`",
+        f"- **Units (`state_unit` / `action_unit`):** `{checkpoint.get('state_unit')}` / `{ckpt_action_unit}`",
+        f"- **Dataset Codebase Version:** `{checkpoint.get('dataset_codebase_version')}`",
         f"- **TorchScript SHA-256:** `{ts_sha256}`",
         f"- **Numerical Parity (`max_abs_diff`):** `{max_abs_diff}` (atol={parity_atol})",
         f"- **Latency (`p50 / p95 / p99` ms):** `{p50_ms:.3f} / {p95_ms:.3f} / {p99_ms:.3f}`",

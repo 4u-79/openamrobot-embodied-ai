@@ -32,6 +32,8 @@ model:
 
   # Vision backbone & cameras (aligned with C9 v1 contract)
   vision_backbone: "resnet18"
+  # Offline policy: pre-cache ResNet18_Weights.DEFAULT under TORCH_HOME on the
+  # GPU training host beforehand; evaluation/inference/export never download weights.
   pretrained_backbone: true
   freeze_backbone_bn: true
   image_imagenet_norm: true

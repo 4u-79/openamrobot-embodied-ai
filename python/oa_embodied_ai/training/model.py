@@ -76,6 +76,7 @@ class MultiCameraVisualBackbone(nn.Module):
         spatial_tokens: bool = True,
         pretrained: bool = False,
         freeze_bn: bool = True,
+        load_pretrained_weights: bool = True,
     ) -> None:
         super().__init__()
         self.d_model = d_model
@@ -83,13 +84,15 @@ class MultiCameraVisualBackbone(nn.Module):
         self.spatial_tokens = spatial_tokens
         self.pretrained = bool(pretrained)
         self.freeze_bn = bool(freeze_bn)
-        if self.pretrained:
+        if self.pretrained and load_pretrained_weights:
             try:
                 base_resnet = models.resnet18(weights=models.ResNet18_Weights.DEFAULT)
             except Exception as exc:
                 raise RuntimeError(
-                    "Failed to load pretrained ResNet-18 weights; ensure ImageNet "
-                    "weights are cached locally for offline training runs."
+                    "Failed to load pretrained ResNet-18 weights; pre-cache "
+                    "ResNet18_Weights.DEFAULT under TORCH_HOME before offline "
+                    "training (or set pretrained_backbone=False). Evaluation and "
+                    "inference never download weights at runtime."
                 ) from exc
         else:
             base_resnet = models.resnet18(weights=None)
@@ -361,7 +364,9 @@ def build_action_head(config: ACTConfig, state_input_dim: int) -> ActionHead:
 class ACTPolicy(nn.Module):
     """Custom visual ACT-like policy; upstream LeRobot compatibility unverified."""
 
-    def __init__(self, config: ACTConfig) -> None:
+    def __init__(
+        self, config: ACTConfig, *, load_pretrained_weights: bool = True
+    ) -> None:
         super().__init__()
         config.validate()
         self.config = config
@@ -373,6 +378,7 @@ class ACTPolicy(nn.Module):
         self.latent_dim = config.latent_dim
         self.d_model = config.d_model
         self.num_cameras = len(config.camera_keys)
+        self.angle_unit: str | None = config.angle_unit
 
         # Multi-camera visual backbone
         self.visual_backbone = MultiCameraVisualBackbone(
@@ -381,6 +387,7 @@ class ACTPolicy(nn.Module):
             spatial_tokens=config.spatial_tokens,
             pretrained=config.pretrained_backbone,
             freeze_bn=config.freeze_backbone_bn,
+            load_pretrained_weights=load_pretrained_weights,
         )
 
         self.camera_identity = nn.Parameter(
@@ -676,6 +683,23 @@ class ACTPolicy(nn.Module):
         pred_actions = self.action_head.decode_prior(obs_memory)
         return pred_actions, None, None
 
+    def set_angle_unit(self, unit: str) -> None:
+        """Bind resolved physical angle unit ('degree' or 'radian') to the policy."""
+        if unit not in ("degree", "radian"):
+            raise ValueError(
+                f"Unsupported angle_unit {unit!r}; expected 'degree' or 'radian'"
+            )
+        if self.config.angle_unit is not None and self.config.angle_unit != unit:
+            raise ValueError(
+                f"Dataset angle unit ({unit!r}) conflicts with configured angle_unit ({self.config.angle_unit!r})"
+            )
+        spec_unit = (self.config.kinematic_chain_spec or {}).get("angle_unit")
+        if spec_unit is not None and spec_unit != unit:
+            raise ValueError(
+                f"Dataset angle unit ({unit!r}) conflicts with kinematic_chain_spec angle_unit ({spec_unit!r})"
+            )
+        self.angle_unit = unit
+
     def compute_loss(
         self,
         pred_actions: torch.Tensor,
@@ -688,6 +712,7 @@ class ACTPolicy(nn.Module):
         sample_weights: torch.Tensor | None = None,
         state: torch.Tensor | None = None,
         raw_target_actions: torch.Tensor | None = None,
+        angle_unit: str | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute combined L1 (gripper-weighted), KL, jerk, FK, and bimanual losses."""
         l1_diff = torch.abs(pred_actions - target_actions)
@@ -773,14 +798,16 @@ class ACTPolicy(nn.Module):
                 if raw_target_actions is not None
                 else self.to_physical_actions(target_actions, state)
             )
-            default_unit = (
-                "degree"
-                if self.config.profile == "lerobot-v0.6.1-bi-openarm-position"
-                else "radian"
+            resolved_unit = (
+                angle_unit
+                or (self.config.kinematic_chain_spec or {}).get("angle_unit")
+                or self.angle_unit
             )
-            angle_unit = (self.config.kinematic_chain_spec or {}).get(
-                "angle_unit", default_unit
-            )
+            if resolved_unit not in ("degree", "radian"):
+                raise ValueError(
+                    "FK/bimanual loss requires an explicit angle_unit ('degree' or 'radian') "
+                    "from dataset metadata or configuration"
+                )
             fk_loss, bimanual_loss = compute_fk_and_bimanual_loss(
                 pred_phys,
                 target_phys,
@@ -788,7 +815,7 @@ class ACTPolicy(nn.Module):
                 self.config.left_arm_joint_indices,
                 self.config.right_arm_joint_indices,
                 self.config.kinematic_chain_spec,
-                angle_unit=angle_unit,
+                angle_unit=resolved_unit,
             )
 
         total_loss = (

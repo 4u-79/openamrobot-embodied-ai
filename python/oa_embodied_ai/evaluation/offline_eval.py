@@ -331,12 +331,17 @@ def run_offline_eval(
     *,
     compute_visual_sensitivity_metric: bool = True,
     max_sensitivity_frames: int = 32,
+    expected_state_unit: str | None = None,
+    expected_action_unit: str | None = None,
 ) -> dict[str, Any]:
     """Run offline evaluation over specified episode parquet files."""
     abs_err_sum = np.zeros(config.action_dim, dtype=np.float64)
     sq_err_sum = np.zeros(config.action_dim, dtype=np.float64)
     total_steps = 0
     discontinuity_accum: list[float] = []
+    resolved_state_unit: str | None = None
+    resolved_action_unit: str | None = None
+    resolved_codebase_version: str | None = None
 
     phase_names = ("approach", "grasp", "transport", "release")
     phase_stats: dict[str, dict[str, float]] = {
@@ -372,6 +377,33 @@ def run_offline_eval(
 
     for episode in episode_paths:
         dataset = MultiCameraACTDataset(dataset_path, [episode], config)
+        if (
+            expected_state_unit is not None
+            and dataset.state_unit != expected_state_unit
+        ):
+            raise ValueError(
+                f"Dataset state_unit ({dataset.state_unit!r}) differs from checkpoint "
+                f"expected_state_unit ({expected_state_unit!r})"
+            )
+        if (
+            expected_action_unit is not None
+            and dataset.action_unit != expected_action_unit
+        ):
+            raise ValueError(
+                f"Dataset action_unit ({dataset.action_unit!r}) differs from checkpoint "
+                f"expected_action_unit ({expected_action_unit!r})"
+            )
+        if (
+            resolved_state_unit is not None
+            and dataset.state_unit != resolved_state_unit
+        ) or (
+            resolved_action_unit is not None
+            and dataset.action_unit != resolved_action_unit
+        ):
+            raise ValueError("Evaluated episodes declare inconsistent physical units")
+        resolved_state_unit = dataset.state_unit
+        resolved_action_unit = dataset.action_unit
+        resolved_codebase_version = dataset.dataset_codebase_version
         raw_states = dataset.episodes_data[0]["states"]
         state_seq = build_state_history_sequence(raw_states, config.state_history_steps)
         act_raw = dataset.samples[0]["act_raw"]
@@ -557,4 +589,9 @@ def run_offline_eval(
         "phases": phases_out,
         "visual_sensitivity": visual_sensitivity,
         "safety_margins": safety_margins,
+        "dataset_metadata": {
+            "state_unit": resolved_state_unit,
+            "action_unit": resolved_action_unit,
+            "dataset_codebase_version": resolved_codebase_version,
+        },
     }
