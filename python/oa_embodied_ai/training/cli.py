@@ -27,6 +27,7 @@ from .ema import ModelEMA
 from .evidence import (
     build_model_card,
     execution_provenance,
+    extract_excused_not_verified_checks,
     write_model_card,
     write_report,
 )
@@ -485,11 +486,13 @@ def _train_snapshot(
     provenance = execution_provenance()
     if provenance["source_sha256"] != source_before["source_sha256"]:
         raise TrainingBlockedError("Package source changed during training")
+    excused_not_verified = extract_excused_not_verified_checks(gate_status)
     gate_evidence = {
         "decision": gate_status.decision,
         "report_sha256": gate_status.report_sha256,
         "input_manifest": gate_status.input_manifest,
         "input_manifest_sha256": json_sha256(gate_status.input_manifest),
+        "excused_not_verified_checks": excused_not_verified,
     }
     write_report(
         output_dir / "c10_gate_evidence.json",
@@ -517,6 +520,7 @@ def _train_snapshot(
             "source_profile": gate_status.source_profile,
             "quality_status": gate_status.quality_status,
             "is_synthetic_override": gate_status.is_synthetic_override,
+            "excused_not_verified_checks": excused_not_verified,
         },
     }
 
@@ -623,6 +627,7 @@ def _train_snapshot(
         state_unit=train_dataset.state_unit,
         action_unit=train_dataset.action_unit,
         dataset_codebase_version=train_dataset.dataset_codebase_version,
+        excused_not_verified_checks=excused_not_verified,
     )
     model_card_json_path, _ = write_model_card(output_dir, model_card)
 
@@ -664,6 +669,7 @@ def _train_snapshot(
         "gate_status": gate_status.quality_status,
         "source_profile": gate_status.source_profile,
         "is_synthetic_override": gate_status.is_synthetic_override,
+        "excused_not_verified_checks": excused_not_verified,
         "acceptance_status": "NOT_VERIFIED_PHYSICAL",
         "production_acceptance": "NOT_VERIFIED",
         "offline_metrics": offline_metrics_summary,

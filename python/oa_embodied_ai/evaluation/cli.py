@@ -12,6 +12,7 @@ from ..training.dataset import find_episode_parquet_files
 from ..training.evidence import (
     build_model_card,
     execution_provenance,
+    extract_excused_not_verified_checks,
     write_model_card,
     write_report,
 )
@@ -192,6 +193,7 @@ def evaluate_c11(
                 YAMLError,
             ):
                 robot_config_hash = None
+        excused_not_verified = extract_excused_not_verified_checks(gate)
         eval_card = build_model_card(
             checkpoint_sha256=checkpoint_hash,
             config=cfg.to_dict(),
@@ -200,6 +202,7 @@ def evaluate_c11(
                 "report_sha256": gate.report_sha256,
                 "input_manifest": gate.input_manifest,
                 "input_manifest_sha256": json_sha256(gate.input_manifest),
+                "excused_not_verified_checks": excused_not_verified,
             },
             provenance=report["provenance"],
             train_episodes=train_ids,
@@ -211,6 +214,7 @@ def evaluate_c11(
             state_unit=resolved_state_unit,
             action_unit=resolved_action_unit,
             dataset_codebase_version=resolved_codebase_version,
+            excused_not_verified_checks=excused_not_verified,
         )
         write_model_card(output_report.parent, eval_card)
     return report

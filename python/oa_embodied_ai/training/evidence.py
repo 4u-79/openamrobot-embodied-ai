@@ -67,6 +67,96 @@ def write_report(path, report):
     )
 
 
+def _normalize_excused_entry(item: Any) -> dict[str, str]:
+    """Normalize a single excused NOT_VERIFIED entry to check_id/observed/label."""
+    if isinstance(item, dict):
+        check_id = str(item.get("check_id", "")).strip()
+        observed = str(item.get("observed", "not_verified")).strip() or "not_verified"
+        if not check_id:
+            raise ValueError("Excused check dict must include non-empty check_id")
+        return {
+            "check_id": check_id,
+            "observed": observed,
+            "label": f"{check_id} ({observed})",
+        }
+    if isinstance(item, str):
+        text = item.strip()
+        if ":" in text:
+            cid, obs = (part.strip() for part in text.split(":", 1))
+        elif "(" in text and text.endswith(")"):
+            cid, obs = text.split("(", 1)
+            cid, obs = cid.strip(), obs[:-1].strip()
+        else:
+            cid, obs = text, "not_verified"
+        if not cid:
+            raise ValueError("Excused check string must include non-empty check_id")
+        return {"check_id": cid, "observed": obs, "label": f"{cid} ({obs})"}
+    raise TypeError(f"Unsupported excused check entry type: {type(item).__name__}")
+
+
+def extract_excused_not_verified_checks(
+    gate_status: Any = None,
+    *,
+    qa_report: dict[str, Any] | None = None,
+    is_synthetic_override: bool | None = None,
+) -> list[dict[str, str]]:
+    """Return unique sorted C10 NOT_VERIFIED checks excused under synthetic override."""
+    explicit = None
+    if gate_status is not None:
+        explicit = (
+            gate_status.get("excused_not_verified_checks")
+            if isinstance(gate_status, dict)
+            else getattr(gate_status, "excused_not_verified_checks", None)
+        )
+    if explicit:
+        deduped: dict[tuple[str, str], dict[str, str]] = {}
+        for entry in explicit:
+            norm = _normalize_excused_entry(entry)
+            deduped[(norm["check_id"], norm["observed"])] = norm
+        return [deduped[k] for k in sorted(deduped)]
+
+    if is_synthetic_override is None and gate_status is not None:
+        is_synthetic_override = bool(
+            gate_status.get("is_synthetic_override", False)
+            if isinstance(gate_status, dict)
+            else getattr(gate_status, "is_synthetic_override", False)
+        )
+    if not is_synthetic_override:
+        return []
+
+    report = qa_report
+    if report is None and gate_status is not None:
+        report = (
+            gate_status.get("qa_report")
+            if isinstance(gate_status, dict)
+            else getattr(gate_status, "qa_report", None)
+        )
+    if not isinstance(report, dict):
+        return []
+
+    deduped = {}
+    for finding in report.get("findings", []):
+        if not isinstance(finding, dict) or finding.get("status") != "NOT_VERIFIED":
+            continue
+        check_id = finding.get("check_id")
+        if not isinstance(check_id, str) or not check_id.strip():
+            continue
+        obs = finding.get("observed")
+        if isinstance(obs, dict) and "status" in obs:
+            obs_str = str(obs["status"]).strip() or "not_verified"
+        elif isinstance(obs, (str, int, float, bool)):
+            obs_str = str(obs).strip() or "not_verified"
+        else:
+            obs_str = "not_verified"
+        key = (check_id, obs_str)
+        deduped[key] = {
+            "check_id": check_id,
+            "observed": obs_str,
+            "label": f"{check_id} ({obs_str})",
+        }
+    return [deduped[k] for k in sorted(deduped)]
+
+
 def build_model_card(
     *,
     checkpoint_sha256: str,
@@ -82,9 +172,15 @@ def build_model_card(
     state_unit: str | None = None,
     action_unit: str | None = None,
     dataset_codebase_version: str | None = None,
+    excused_not_verified_checks: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Assemble an auditable C11 model card with explicit NOT_VERIFIED boundaries."""
     manifest = gate_evidence.get("input_manifest", {})
+    excused = (
+        list(excused_not_verified_checks)
+        if excused_not_verified_checks is not None
+        else list(gate_evidence.get("excused_not_verified_checks", []))
+    )
     return {
         "card_version": 1,
         "provenance": {
@@ -117,6 +213,7 @@ def build_model_card(
             "acceptance_status": "NOT_VERIFIED_PHYSICAL",
             "production_acceptance": "NOT_VERIFIED",
             "closed_loop_rollouts": 0,
+            "excused_not_verified_checks": excused,
             "not_verified": [
                 "Physical robot actuation and hardware safety acceptance",
                 "Closed-loop MuJoCo/Gazebo rollout task success (0 rollouts executed)",
@@ -140,12 +237,21 @@ def write_model_card(output_dir: Path, card: dict[str, Any]) -> tuple[Path, Path
     prov = card["provenance"]
     gov = card["governance"]
     splits = card["splits"]
+    excused_list = gov.get("excused_not_verified_checks", [])
+    excused_md = (
+        ", ".join(
+            f"`{item.get('label', item.get('check_id', ''))}`" for item in excused_list
+        )
+        if excused_list
+        else "`none`"
+    )
     md_lines = [
         "# C11 Model Card",
         "",
         f"- **Acceptance Status:** `{gov['acceptance_status']}`",
         f"- **Production Acceptance:** `{gov['production_acceptance']}`",
         f"- **Closed-Loop Rollouts:** `{gov['closed_loop_rollouts']}`",
+        f"- **Excused C10 NOT_VERIFIED Checks:** {excused_md}",
         f"- **Profile:** `{prov['profile']}` (`{prov['schema_revision']}`)",
         f"- **Units (`state_unit` / `action_unit`):** `{prov.get('state_unit')}` / `{prov.get('action_unit')}`",
         f"- **Dataset Codebase Version:** `{prov.get('dataset_codebase_version')}`",

@@ -34,7 +34,17 @@ from oa_embodied_ai.training.dataset import (
     find_episode_parquet_files,
     release_capture_cache,
 )
-from oa_embodied_ai.training.gate import TrainingBlockedError
+from oa_embodied_ai.training.evidence import (
+    build_model_card,
+    extract_excused_not_verified_checks,
+    write_model_card,
+)
+from oa_embodied_ai.training.gate import (
+    TrainingBlockedError,
+)
+from oa_embodied_ai.training.gate import (
+    verify_training_gate as real_verify_training_gate,
+)
 from oa_embodied_ai.training.inputs import file_sha256, inventory
 from oa_embodied_ai.training.model import ACTPolicy, align_camera_state_dict
 from oa_embodied_ai.training.runtime import ACTInferenceSession
@@ -735,3 +745,145 @@ def test_c9_camera_order_canonicalization_and_view_alignment(
         reordered_sd, legacy_order, CANONICAL_CAMERA_KEYS
     )
     assert torch.equal(aligned_sd["camera_identity"], legacy_cam_id)
+
+
+def test_single_and_dual_excused_not_verified_provenance(
+    synthetic_inputs, tiny_config, tmp_path
+):
+    root, policy, manifest = synthetic_inputs
+
+    # 1. Single-excused: synthetic fixture produces C10_REAL_EPISODE (synthetic)
+    run_single = tmp_path / "single_excused"
+    summary_single = train_act(
+        root,
+        tiny_config,
+        output_dir=run_single,
+        smoke_test=True,
+        allow_synthetic_eval=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+    )
+    expected_single = [
+        {
+            "check_id": "C10_REAL_EPISODE",
+            "observed": "synthetic",
+            "label": "C10_REAL_EPISODE (synthetic)",
+        }
+    ]
+    assert summary_single["excused_not_verified_checks"] == expected_single
+    ckpt_single = torch.load(
+        summary_single["checkpoint_path"], map_location="cpu", weights_only=True
+    )
+    assert ckpt_single["gate_status"]["excused_not_verified_checks"] == expected_single
+    assert (
+        ckpt_single["gate_evidence"]["excused_not_verified_checks"] == expected_single
+    )
+    card_single = json.loads(
+        (run_single / "model_card.json").read_text(encoding="utf-8")
+    )
+    assert card_single["governance"]["acceptance_status"] == "NOT_VERIFIED_PHYSICAL"
+    assert card_single["governance"]["production_acceptance"] == "NOT_VERIFIED"
+    assert card_single["governance"]["excused_not_verified_checks"] == expected_single
+    assert "C10_REAL_EPISODE (synthetic)" in (run_single / "model_card.md").read_text(
+        encoding="utf-8"
+    )
+
+    # 2. Dual-excused helper extraction: raw qa_report findings vs explicit GateStatus field
+    dual_findings = [
+        {
+            "check_id": "C10_REAL_EPISODE",
+            "status": "NOT_VERIFIED",
+            "observed": "synthetic",
+        },
+        {
+            "check_id": "C10_CALIBRATION",
+            "status": "NOT_VERIFIED",
+            "observed": {"status": "not_measured"},
+        },
+        {"check_id": "C10_VIDEO", "status": "PASS", "observed": {"frames": 2}},
+    ]
+    extracted_from_report = extract_excused_not_verified_checks(
+        qa_report={"findings": dual_findings}, is_synthetic_override=True
+    )
+    expected_dual = [
+        {
+            "check_id": "C10_CALIBRATION",
+            "observed": "not_measured",
+            "label": "C10_CALIBRATION (not_measured)",
+        },
+        {
+            "check_id": "C10_REAL_EPISODE",
+            "observed": "synthetic",
+            "label": "C10_REAL_EPISODE (synthetic)",
+        },
+    ]
+    assert extracted_from_report == expected_dual
+
+    class _MockGateStatus:
+        excused_not_verified_checks = (
+            "C10_REAL_EPISODE: synthetic",
+            "C10_CALIBRATION: not_measured",
+        )
+
+    assert extract_excused_not_verified_checks(_MockGateStatus()) == expected_dual
+
+    manual_card = build_model_card(
+        checkpoint_sha256="abc",
+        config=tiny_config.to_dict(),
+        gate_evidence={
+            "decision": {},
+            "report_sha256": "def",
+            "input_manifest": {},
+            "input_manifest_sha256": "ghi",
+        },
+        provenance={"git_commit": "0" * 40},
+        train_episodes=[0],
+        val_episodes=[1],
+        excused_not_verified_checks=expected_dual,
+    )
+    _, manual_md = write_model_card(tmp_path / "manual_card", manual_card)
+    manual_md_text = manual_md.read_text(encoding="utf-8")
+    assert "C10_CALIBRATION (not_measured)" in manual_md_text
+    assert "C10_REAL_EPISODE (synthetic)" in manual_md_text
+
+    # 3. End-to-end dual-excused training provenance (without modifying gate.py)
+    def wrapped_gate(*args, **kwargs):
+        gs = real_verify_training_gate(*args, **kwargs)
+        gs.qa_report = {
+            **gs.qa_report,
+            "findings": [
+                *gs.qa_report["findings"],
+                {
+                    "check_id": "C10_CALIBRATION",
+                    "status": "NOT_VERIFIED",
+                    "observed": {"status": "not_measured"},
+                },
+            ],
+        }
+        return gs
+
+    run_dual = tmp_path / "dual_excused"
+    with patch(
+        "oa_embodied_ai.training.cli.verify_training_gate", side_effect=wrapped_gate
+    ):
+        summary_dual = train_act(
+            root,
+            tiny_config,
+            output_dir=run_dual,
+            smoke_test=True,
+            allow_synthetic_eval=True,
+            input_manifest_path=manifest,
+            policy_path=policy,
+        )
+    assert summary_dual["excused_not_verified_checks"] == expected_dual
+    ckpt_dual = torch.load(
+        summary_dual["checkpoint_path"], map_location="cpu", weights_only=True
+    )
+    assert ckpt_dual["gate_status"]["excused_not_verified_checks"] == expected_dual
+    card_dual = json.loads((run_dual / "model_card.json").read_text(encoding="utf-8"))
+    assert card_dual["governance"]["acceptance_status"] == "NOT_VERIFIED_PHYSICAL"
+    assert card_dual["governance"]["production_acceptance"] == "NOT_VERIFIED"
+    assert card_dual["governance"]["excused_not_verified_checks"] == expected_dual
+    md_dual = (run_dual / "model_card.md").read_text(encoding="utf-8")
+    assert "C10_CALIBRATION (not_measured)" in md_dual
+    assert "C10_REAL_EPISODE (synthetic)" in md_dual
