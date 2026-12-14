@@ -3,20 +3,20 @@
 """Read-only C10 episode quality gate. See docs/c10/README.md."""
 
 import argparse
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal
 import hashlib
 import json
 import math
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import threading
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from pathlib import Path
 
-from jsonschema import Draft202012Validator
 import yaml
+from jsonschema import Draft202012Validator
 
 from .contract import load_c9_schema
 from .semantics import check_episode
@@ -737,6 +737,8 @@ def check_dataset(
     c9_schema_path=None,
     workers=1,
 ):
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+        raise ValueError("workers must be a positive integer")
     root = Path(dataset_path).resolve()
     findings, reports = [], []
     provenance = {"c9_contract": None, "policy": None,
@@ -748,8 +750,6 @@ def check_dataset(
                              episode=context["episode"],frame=frame,stream=stream,observed=observed,expected=expected,
                              units=units,threshold=threshold,policy=policy,fix=fix,source=context["source"]))
     try:
-        if type(workers) is not int or workers < 1:
-            raise ValueError("workers must be a positive integer")
         if not root.is_dir():
             raise FileNotFoundError("dataset path is not an available directory")
         if episode_indices is not None:
@@ -921,6 +921,8 @@ def main(argv=None):
         help="Number of worker threads for C10 episode QA (default: 1)",
     )
     args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error("--workers must be a positive integer")
     if args.policy and args.report.resolve() == args.policy.resolve():
         parser.error("--report must not overwrite the reviewed policy")
     if args.c9_schema and args.report.resolve() == args.c9_schema.resolve():
