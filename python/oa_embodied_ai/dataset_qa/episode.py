@@ -610,7 +610,7 @@ def check_dataset(
     findings, reports = [], []
     provenance = {"c9_contract": None, "policy": None,
                   "checker_files_sha256": {name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest()
-                                           for name in ("episode.py", "semantics.py", "strict_io.py", "contract.py", "handoff.py", "video.py")}}
+                                           for name in ("episode.py", "semantics.py", "strict_io.py", "contract.py", "handoff.py", "video.py", "cache.py")}}
     context = {"episode":None, "source": None}
     def emit(check_id,status,observed=None,expected=None,units=None,threshold=None,policy=None,fix="Resolve the reported mismatch.",frame=None,stream=None):
         findings.append(dict(check_id=check_id,status=status,severity={"PASS":"INFO","REJECT":"ERROR","NOT_VERIFIED":"BLOCKER"}[status],

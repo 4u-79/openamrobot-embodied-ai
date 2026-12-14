@@ -18,7 +18,7 @@ from oa_embodied_ai.dataset_qa import episode as c10_episode
 from oa_embodied_ai.evaluation import cli as eval_cli
 from oa_embodied_ai.training import cli as training_cli
 from oa_embodied_ai.training.config import get_profile_config
-from oa_embodied_ai.training.gate import verify_training_gate
+from oa_embodied_ai.training.gate import TrainingBlockedError, verify_training_gate
 from oa_embodied_ai.training.inputs import file_sha256, inventory
 
 
@@ -389,9 +389,27 @@ def test_verify_training_gate_workers_equivalence(tmp_path, monkeypatch):
     assert gate_w1.reasons == gate_w4.reasons
     assert gate_w1.decision == gate_w4.decision
     assert gate_w1.report_sha256 == gate_w4.report_sha256
+    assert gate_w1.qa_report["provenance"]["checker_files_sha256"][
+        "cache.py"
+    ] == file_sha256(Path(c10_episode.__file__).parent / "cache.py")
     assert json.dumps(gate_w1.qa_report, sort_keys=True) == json.dumps(
         gate_w4.qa_report, sort_keys=True
     )
+
+    def tampered_cache_check(*args, workers=1, **kwargs):
+        report = tracked_check_dataset(*args, workers=workers, **kwargs)
+        report["provenance"]["checker_files_sha256"]["cache.py"] = "0" * 64
+        return report
+
+    monkeypatch.setattr(c10_episode, "check_dataset", tampered_cache_check)
+    with pytest.raises(TrainingBlockedError, match="checker provenance mismatch"):
+        verify_training_gate(
+            root,
+            allow_synthetic_override=True,
+            input_manifest_path=manifest_path,
+            policy_path=policy_path,
+            workers=4,
+        )
 
 
 @pytest.mark.parametrize("bad_workers", [0, -1, True, False, 1.5, "4"])

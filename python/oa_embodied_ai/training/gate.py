@@ -169,6 +169,7 @@ def verify_training_gate(
                 "contract.py",
                 "handoff.py",
                 "video.py",
+                "cache.py",
             )
         }
         if provenance.get("checker_files_sha256") != expected_checker:
