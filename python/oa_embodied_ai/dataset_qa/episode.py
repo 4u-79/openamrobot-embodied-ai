@@ -9,7 +9,6 @@ import math
 import shutil
 import subprocess
 import sys
-import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
@@ -18,158 +17,11 @@ from pathlib import Path
 import yaml
 from jsonschema import Draft202012Validator
 
+from .cache import _RunCache
 from .contract import load_c9_schema
 from .semantics import check_episode
 from .strict_io import load_data, unique_pairs
 from .video import PROBE_ENTRIES, segment_positions
-
-
-class _RunCache:
-    """Thread-safe per-run cache for shared v3.0 Parquet, video, and artifact checks."""
-
-    def __init__(self):
-        self._guard = threading.Lock()
-        self._locks = {}
-        self._results = {}
-
-    def _single_flight(self, key, fn):
-        with self._guard:
-            if key in self._results:
-                ok, payload = self._results[key]
-                if ok:
-                    return payload
-                raise payload
-            lock = self._locks.setdefault(key, threading.Lock())
-        with lock:
-            with self._guard:
-                if key in self._results:
-                    ok, payload = self._results[key]
-                    if ok:
-                        return payload
-                    raise payload
-            try:
-                value = fn()
-            except Exception as exc:
-                with self._guard:
-                    self._results[key] = (False, exc)
-                raise
-            with self._guard:
-                self._results[key] = (True, value)
-            return value
-
-    def get_parquet_shard(self, path):
-        resolved = Path(path).resolve()
-
-        def load_shard():
-            if not resolved.is_file():
-                return None
-            table = parquet(resolved)
-            all_rows = table.to_pylist()
-            if any(
-                type(row.get(key)) is not int or row[key] < 0
-                for row in all_rows
-                for key in ("episode_index", "frame_index", "task_index")
-            ):
-                raise ValueError(
-                    "native row episode_index, frame_index and task_index must be nonnegative integers"
-                )
-            rows_by_episode = {}
-            raw_episode_indices = set()
-            for row in all_rows:
-                ep_idx = row["episode_index"]
-                raw_episode_indices.add(ep_idx)
-                rows_by_episode.setdefault(ep_idx, []).append(row)
-            return {
-                "table": table,
-                "rows_by_episode": rows_by_episode,
-                "raw_episode_indices": raw_episode_indices,
-            }
-
-        return self._single_flight(("parquet", str(resolved)), load_shard)
-
-    def get_video_probe(self, path):
-        resolved = Path(path).resolve()
-
-        def run_probe():
-            if not resolved.is_file():
-                raise FileNotFoundError(str(resolved))
-            if not shutil.which("ffprobe"):
-                raise FileNotFoundError(
-                    "ffprobe is unavailable; video decode/count was not performed"
-                )
-            proc = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "error",
-                    "-select_streams",
-                    "v:0",
-                    "-show_frames",
-                    "-show_entries",
-                    PROBE_ENTRIES,
-                    "-of",
-                    "json",
-                    str(resolved),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            if proc.returncode or proc.stderr.strip():
-                raise ValueError(proc.stderr or "ffprobe decode failed")
-            return json.loads(proc.stdout)
-
-        return self._single_flight(("ffprobe", str(resolved)), run_probe)
-
-    def get_video_framemd5(self, path, expected_frame_count):
-        resolved = Path(path).resolve()
-
-        def run_framemd5():
-            if not shutil.which("ffmpeg"):
-                raise FileNotFoundError("ffmpeg is unavailable")
-            decoded = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-v",
-                    "error",
-                    "-i",
-                    str(resolved),
-                    "-map",
-                    "0:v:0",
-                    "-f",
-                    "framemd5",
-                    "-",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            if decoded.returncode or decoded.stderr.strip():
-                raise ValueError(decoded.stderr or "ffmpeg content decode failed")
-            hashes = [
-                line.split(",")[-1].strip()
-                for line in decoded.stdout.splitlines()
-                if line and not line.startswith("#")
-            ]
-            if len(hashes) != expected_frame_count:
-                raise ValueError(
-                    "decoded image hashes and frame metadata count disagree"
-                )
-            return hashes
-
-        return self._single_flight(("framemd5", str(resolved)), run_framemd5)
-
-    def get_artifact_sha256(self, root, relative_path):
-        def read_digest():
-            path = inside(root, relative_path)
-            if not path.is_file():
-                raise FileNotFoundError(relative_path)
-            return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-
-        return self._single_flight(("artifact", str(relative_path)), read_digest)
-
 
 
 def report_value(value):
@@ -271,7 +123,7 @@ def read_rows(root, info, episode, emit, known_episode_indices=None, *, cache=No
                  fix="Provide the native episode Parquet artifact.")
             return None
         if cache is not None:
-            shard = cache.get_parquet_shard(path)
+            shard = cache.get_parquet_shard(path, parquet_loader=parquet)
             table = shard["table"]
             raw_episode_indices = shard["raw_episode_indices"]
             rows = shard["rows_by_episode"].get(episode["episode_index"], [])
@@ -341,7 +193,12 @@ def _inspect_video_stream(root, stream, name, info, episode, policy, cache):
         if not path.is_file():
             raise FileNotFoundError(str(path.relative_to(root)))
         if cache is not None:
-            probe = cache.get_video_probe(path)
+            probe = cache.get_video_probe(
+                path,
+                run_subprocess=subprocess.run,
+                which=shutil.which,
+                probe_entries=PROBE_ENTRIES,
+            )
         else:
             if not shutil.which("ffprobe"):
                 raise FileNotFoundError(
@@ -407,7 +264,12 @@ def _inspect_video_stream(root, stream, name, info, episode, policy, cache):
             )
         elif valid:
             if cache is not None:
-                hashes = cache.get_video_framemd5(path, len(all_frames))
+                hashes = cache.get_video_framemd5(
+                    path,
+                    len(all_frames),
+                    run_subprocess=subprocess.run,
+                    which=shutil.which,
+                )
             else:
                 decoded = subprocess.run(
                     [
@@ -573,7 +435,12 @@ def evidence(root, sidecar, policy, emit, *, conversion_origin=None, cache=None)
 def verify_artifact(root, artifact, declared, emit, stream, *, cache=None):
     try:
         if cache is not None:
-            digest = cache.get_artifact_sha256(root, artifact["path"])
+            digest = cache.get_artifact_sha256(
+                root,
+                artifact["path"],
+                inside_fn=inside,
+                sha256_fn=hashlib.sha256,
+            )
         else:
             path = inside(root, artifact["path"])
             if not path.is_file():
