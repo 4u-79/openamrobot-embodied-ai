@@ -46,10 +46,14 @@ class GateStatus:
 
 
 def _synthetic_testing_ready(report, manifest):
-    """Permit ONLY the real-episode exception; never manufacture a C10 PASS.
+    """Permit ONLY the real-episode and unmeasured-calibration exceptions; never
+    manufacture a C10 PASS.
 
     This is software-test execution permission, separate from canonical training
-    readiness. Every other diagnostic must be present and PASS.
+    readiness. Every other diagnostic must be present and PASS. A C10_CALIBRATION
+    finding may be NOT_VERIFIED only when its residual says `not_measured`
+    (simulated cameras); a missing calibration artifact, or a measured residual
+    without reviewed criteria, still blocks.
     """
     findings, episodes = report.get("findings"), report.get("episodes")
     if (
@@ -90,6 +94,14 @@ def _synthetic_testing_ready(report, manifest):
             if (
                 finding.get("status") != "NOT_VERIFIED"
                 or finding.get("observed") != "synthetic"
+            ):
+                return False
+        elif finding["check_id"] == "C10_CALIBRATION":
+            # Simulated cameras: residual not measured. Stays NOT_VERIFIED in C10, never PASS
+            if finding.get("status") != "PASS" and (
+                finding.get("status") != "NOT_VERIFIED"
+                or not isinstance(finding.get("observed"), dict)
+                or finding["observed"].get("status") != "not_measured"
             ):
                 return False
         elif finding.get("status") != "PASS":
@@ -198,6 +210,7 @@ def verify_training_gate(
             ):
                 raise ValueError(
                     "Synthetic testing requires complete QA except real-episode evidence"
+                    " and unmeasured simulated-camera calibration"
                 )
             LOG.warning(
                 "Synthetic software test only; canonical C10 remains NOT_VERIFIED"
