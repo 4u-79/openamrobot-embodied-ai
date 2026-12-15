@@ -46,6 +46,7 @@ def train_act(
     *,
     input_manifest_path=None,
     policy_path=None,
+    qa_workers: int = 1,
 ) -> Dict[str, Any]:
     """Execute ACT baseline training pipeline with mandatory pre-flight gate.
 
@@ -80,6 +81,7 @@ def train_act(
             policy_copy,
             dataset_path,
             policy_path,
+            qa_workers,
         )
     write_report(output_dir / "c11_training_summary.json", summary)
     return summary
@@ -96,6 +98,7 @@ def _train_snapshot(
     policy_path,
     original_dataset_path,
     original_policy_path,
+    qa_workers=1,
 ):
     # 1. Mandatory Pre-Flight Gate Verification (Fail-Closed)
     LOG.info("Executing mandatory C10 pre-flight gate...")
@@ -105,6 +108,7 @@ def _train_snapshot(
         allow_synthetic_override=allow_synthetic_eval,
         input_manifest_path=input_manifest_path,
         policy_path=policy_path,
+        workers=qa_workers,
     )
     LOG.info(
         "Canonical C10 status=%s; synthetic_test=%s",
@@ -367,8 +371,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--batch-size", type=int, default=None, help="Batch size")
     parser.add_argument("--device", type=str, default=None, help="Device (cpu or cuda)")
     parser.add_argument("--seed", type=int, default=None, help="Random seed")
+    parser.add_argument(
+        "--qa-workers",
+        type=int,
+        default=1,
+        help="Parallel worker threads for the C10 pre-flight QA gate (default: 1)",
+    )
 
     args = parser.parse_args(argv)
+    if args.qa_workers < 1:
+        parser.error("--qa-workers must be a positive integer")
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -407,6 +419,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             allow_synthetic_eval=args.allow_synthetic_eval,
             input_manifest_path=args.input_manifest,
             policy_path=args.policy,
+            qa_workers=args.qa_workers,
         )
         return 0
     except TrainingBlockedError as exc:

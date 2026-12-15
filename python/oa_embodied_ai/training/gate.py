@@ -130,12 +130,15 @@ def verify_training_gate(
     *,
     input_manifest_path=None,
     policy_path=None,
+    workers: int = 1,
 ):
     """Rerun C10 on the independently bound snapshot and exact selection.
 
     An optional old report is only a strict comparison artifact, never a gate
     substitute. No automatic discovery in the dataset or working directory.
     """
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+        raise ValueError("workers must be a positive integer")
     try:
         if input_manifest_path is None or policy_path is None:
             raise ValueError("Explicit input manifest and reviewed policy are required")
@@ -143,7 +146,10 @@ def verify_training_gate(
         manifest = load_input_manifest(input_manifest_path)
         get_profile_config(manifest["profile"]).validate()
         assert_unchanged(root, manifest, policy_path)
-        report = c10.check_dataset(root, Path(policy_path), manifest["episode_indices"])
+        check_kwargs = {"workers": workers} if workers != 1 else {}
+        report = c10.check_dataset(
+            root, Path(policy_path), manifest["episode_indices"], **check_kwargs
+        )
         assert_unchanged(root, manifest, policy_path)
         decision = training_readiness(
             report,
@@ -163,6 +169,7 @@ def verify_training_gate(
                 "contract.py",
                 "handoff.py",
                 "video.py",
+                "cache.py",
             )
         }
         if provenance.get("checker_files_sha256") != expected_checker:

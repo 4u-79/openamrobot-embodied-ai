@@ -3,24 +3,25 @@
 """Read-only C10 episode quality gate. See docs/c10/README.md."""
 
 import argparse
-from collections import Counter
-from decimal import Decimal
 import hashlib
 import json
 import math
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from pathlib import Path
 
-from jsonschema import Draft202012Validator
 import yaml
+from jsonschema import Draft202012Validator
 
-from .strict_io import load_data, unique_pairs
+from .cache import _RunCache
 from .contract import load_c9_schema
 from .semantics import check_episode
+from .strict_io import load_data, unique_pairs
 from .video import PROBE_ENTRIES, segment_positions
-
 
 
 def report_value(value):
@@ -109,7 +110,7 @@ def native_metadata(root):
     return info, tasks, {row["episode_index"]: row for row in episodes}
 
 
-def read_rows(root, info, episode, emit, known_episode_indices=None):
+def read_rows(root, info, episode, emit, known_episode_indices=None, *, cache=None):
     try:
         template = info.get("data_path", "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet")
         args = dict(episode_index=episode["episode_index"],
@@ -121,17 +122,24 @@ def read_rows(root, info, episode, emit, known_episode_indices=None):
             emit("C10_NATIVE_DATA", "NOT_VERIFIED", observed=str(path.relative_to(root)),
                  fix="Provide the native episode Parquet artifact.")
             return None
-        table = parquet(path)
-        all_rows = table.to_pylist()
-        if any(type(row.get(key)) is not int or row[key] < 0
-               for row in all_rows for key in ("episode_index", "frame_index", "task_index")):
-            raise ValueError("native row episode_index, frame_index and task_index must be nonnegative integers")
+        if cache is not None:
+            shard = cache.get_parquet_shard(path, parquet_loader=parquet)
+            table = shard["table"]
+            raw_episode_indices = shard["raw_episode_indices"]
+            rows = shard["rows_by_episode"].get(episode["episode_index"], [])
+        else:
+            table = parquet(path)
+            all_rows = table.to_pylist()
+            if any(type(row.get(key)) is not int or row[key] < 0
+                   for row in all_rows for key in ("episode_index", "frame_index", "task_index")):
+                raise ValueError("native row episode_index, frame_index and task_index must be nonnegative integers")
+            raw_episode_indices = {row.get("episode_index") for row in all_rows}
+            rows = [row for row in all_rows if row.get("episode_index") == episode["episode_index"]]
         if known_episode_indices is not None:
-            orphans = sorted({row.get("episode_index") for row in all_rows if row.get("episode_index") not in known_episode_indices},key=str)
-            emit("C10_NATIVE_DATA", "REJECT" if orphans else "PASS",observed=orphans,
+            orphans = sorted((idx for idx in raw_episode_indices if idx not in known_episode_indices), key=str)
+            emit("C10_NATIVE_DATA", "REJECT" if orphans else "PASS", observed=orphans,
                  expected="every stored episode_index belongs to the native episode registry",
                  fix="Reconcile orphan rows in the referenced native Parquet file with immutable episode metadata.")
-        rows = [row for row in all_rows if row.get("episode_index") == episode["episode_index"]]
         emit("C10_NATIVE_DATA", "PASS", observed=len(rows), expected=episode.get("length"), units="frames")
         import pyarrow as pa
         for key in ("observation.state", "action"):
@@ -152,78 +160,206 @@ def read_rows(root, info, episode, emit, known_episode_indices=None):
     return None
 
 
-def videos(root, sidecar, info, episode, policy, emit):
-    for name, stream in sidecar["openamrobot"]["streams"].items():
-        if "frame" not in stream:
-            continue
-        key = stream["native_feature_key"]
-        try:
-            template = info.get("video_path")
-            if not template:
-                raise FileNotFoundError("No native video_path descriptor")
-            chunk = episode.get(f"videos/{key}/chunk_index")
-            file_index = episode.get(f"videos/{key}/file_index")
-            # v3 shared containers must have explicit per-episode timestamp offsets.
-            start = episode.get(f"videos/{key}/from_timestamp")
-            end = episode.get(f"videos/{key}/to_timestamp")
-            shared = "{file_index" in template
-            if shared and (chunk is None or file_index is None or start is None or end is None):
-                raise FileNotFoundError("Missing v3 video chunk/file/time range binding")
-            path = inside(root, template.format(video_key=key, chunk_index=chunk, file_index=file_index,
-                                               episode_index=episode["episode_index"],
-                                               episode_chunk=episode["episode_index"] // info.get("chunks_size", 1000)))
-            if not path.is_file():
-                raise FileNotFoundError(str(path.relative_to(root)))
+def _inspect_video_stream(root, stream, name, info, episode, policy, cache):
+    """Run fail-closed C10 video metadata and optional freshness checks for one stream."""
+    ep_findings = []
+
+    def emit_local(check_id, status, **kwargs):
+        ep_findings.append((check_id, status, {"stream": name, **kwargs}))
+
+    key = stream["native_feature_key"]
+    try:
+        template = info.get("video_path")
+        if not template:
+            raise FileNotFoundError("No native video_path descriptor")
+        chunk = episode.get(f"videos/{key}/chunk_index")
+        file_index = episode.get(f"videos/{key}/file_index")
+        # v3 shared containers must have explicit per-episode timestamp offsets.
+        start = episode.get(f"videos/{key}/from_timestamp")
+        end = episode.get(f"videos/{key}/to_timestamp")
+        shared = "{file_index" in template
+        if shared and (chunk is None or file_index is None or start is None or end is None):
+            raise FileNotFoundError("Missing v3 video chunk/file/time range binding")
+        path = inside(
+            root,
+            template.format(
+                video_key=key,
+                chunk_index=chunk,
+                file_index=file_index,
+                episode_index=episode["episode_index"],
+                episode_chunk=episode["episode_index"] // info.get("chunks_size", 1000),
+            ),
+        )
+        if not path.is_file():
+            raise FileNotFoundError(str(path.relative_to(root)))
+        if cache is not None:
+            probe = cache.get_video_probe(
+                path,
+                run_subprocess=subprocess.run,
+                which=shutil.which,
+                probe_entries=PROBE_ENTRIES,
+            )
+        else:
             if not shutil.which("ffprobe"):
-                raise FileNotFoundError("ffprobe is unavailable; video decode/count was not performed")
-            proc = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_frames",
-                                   "-show_entries", PROBE_ENTRIES, "-of", "json", str(path)],
-                                  capture_output=True, text=True, timeout=60)
+                raise FileNotFoundError(
+                    "ffprobe is unavailable; video decode/count was not performed"
+                )
+            proc = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "v:0",
+                    "-show_frames",
+                    "-show_entries",
+                    PROBE_ENTRIES,
+                    "-of",
+                    "json",
+                    str(path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
             if proc.returncode or proc.stderr.strip():
                 raise ValueError(proc.stderr or "ffprobe decode failed")
             probe = json.loads(proc.stdout)
-            all_frames = probe["frames"]
-            positions = segment_positions(probe, start, end) if shared else segment_positions(probe)
-            frames = [all_frames[i] for i in positions]
-            shape = stream["frame"]
-            valid = len(frames) == episode["length"] and all(f["width"] == shape["width"] and f["height"] == shape["height"] for f in frames)
-            emit("C10_VIDEO", "PASS" if valid else "REJECT", stream=name, observed={"frames":len(frames)},
-                 expected={"frames":episode["length"],"width":shape["width"],"height":shape["height"]},
-                 units="frames,pixels", fix="Restore the recorded video segment and native frame binding.")
-            # Source IDs cannot prove pixel freshness. Identical images are not
-            # automatically bad (a static scene is legitimate); policy decides.
-            content_policy = policy.get("video_content", {}).get(name, {})
-            limit = content_policy.get("max_identical_run")
-            reviewed = policy.get("approved") is True and bool(policy.get("id")) and bool(policy.get("evidence"))
-            if not reviewed or type(limit) is not int or limit < 1 or not shutil.which("ffmpeg"):
-                emit("C10_VIDEO", "NOT_VERIFIED", stream=name,
-                     observed="pixel-content freshness was not measured",
-                     expected="decoded image-content evidence with reviewed static-scene policy",
-                     fix="Supply ffmpeg and a reviewed video_content max_identical_run policy; source IDs alone do not prove fresh pixels.")
-            elif valid:
-                decoded = subprocess.run(["ffmpeg","-v","error","-i",str(path),"-map","0:v:0","-f","framemd5","-"],
-                                         capture_output=True,text=True,timeout=60)
+        all_frames = probe["frames"]
+        positions = segment_positions(probe, start, end) if shared else segment_positions(probe)
+        frames = [all_frames[i] for i in positions]
+        shape = stream["frame"]
+        valid = len(frames) == episode["length"] and all(
+            f["width"] == shape["width"] and f["height"] == shape["height"] for f in frames
+        )
+        emit_local(
+            "C10_VIDEO",
+            "PASS" if valid else "REJECT",
+            observed={"frames": len(frames)},
+            expected={
+                "frames": episode["length"],
+                "width": shape["width"],
+                "height": shape["height"],
+            },
+            units="frames,pixels",
+            fix="Restore the recorded video segment and native frame binding.",
+        )
+        # Source IDs cannot prove pixel freshness. Identical images are not
+        # automatically bad (a static scene is legitimate); policy decides.
+        content_policy = policy.get("video_content", {}).get(name, {})
+        limit = content_policy.get("max_identical_run")
+        reviewed = (
+            policy.get("approved") is True
+            and bool(policy.get("id"))
+            and bool(policy.get("evidence"))
+        )
+        if not reviewed or type(limit) is not int or limit < 1 or not shutil.which("ffmpeg"):
+            emit_local(
+                "C10_VIDEO",
+                "NOT_VERIFIED",
+                observed="pixel-content freshness was not measured",
+                expected="decoded image-content evidence with reviewed static-scene policy",
+                fix="Supply ffmpeg and a reviewed video_content max_identical_run policy; source IDs alone do not prove fresh pixels.",
+            )
+        elif valid:
+            if cache is not None:
+                hashes = cache.get_video_framemd5(
+                    path,
+                    len(all_frames),
+                    run_subprocess=subprocess.run,
+                    which=shutil.which,
+                )
+            else:
+                decoded = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(path),
+                        "-map",
+                        "0:v:0",
+                        "-f",
+                        "framemd5",
+                        "-",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
                 if decoded.returncode or decoded.stderr.strip():
                     raise ValueError(decoded.stderr or "ffmpeg content decode failed")
-                hashes = [line.split(",")[-1].strip() for line in decoded.stdout.splitlines() if line and not line.startswith("#")]
+                hashes = [
+                    line.split(",")[-1].strip()
+                    for line in decoded.stdout.splitlines()
+                    if line and not line.startswith("#")
+                ]
                 if len(hashes) != len(all_frames):
-                    raise ValueError("decoded image hashes and frame metadata count disagree")
-                run, maximum, previous = 0, 0, None
-                for i in positions:
-                    digest = hashes[i]
-                    run = run + 1 if digest == previous else 1
-                    previous = digest
-                    maximum = max(maximum,run)
-                emit("C10_VIDEO", "PASS" if maximum <= limit else "REJECT", stream=name,
-                     observed={"max_identical_run":maximum},expected=content_policy,units="frames",
-                     threshold=limit,policy=policy.get("id"),fix="Review repeated decoded images against the recorded scene and approved freshness policy.")
-        except FileNotFoundError as error:
-            emit("C10_VIDEO", "NOT_VERIFIED", stream=name, observed=str(error), fix="Provide native video artifacts, metadata offsets and ffprobe.")
-        except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
-            emit("C10_VIDEO", "REJECT", stream=name, observed=str(error), fix="Restore a decodable video and consistent frame range.")
+                    raise ValueError(
+                        "decoded image hashes and frame metadata count disagree"
+                    )
+            run, maximum, previous = 0, 0, None
+            for i in positions:
+                digest = hashes[i]
+                run = run + 1 if digest == previous else 1
+                previous = digest
+                maximum = max(maximum, run)
+            emit_local(
+                "C10_VIDEO",
+                "PASS" if maximum <= limit else "REJECT",
+                observed={"max_identical_run": maximum},
+                expected=content_policy,
+                units="frames",
+                threshold=limit,
+                policy=policy.get("id"),
+                fix="Review repeated decoded images against the recorded scene and approved freshness policy.",
+            )
+    except FileNotFoundError as error:
+        emit_local(
+            "C10_VIDEO",
+            "NOT_VERIFIED",
+            observed=str(error),
+            fix="Provide native video artifacts, metadata offsets and ffprobe.",
+        )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as error:
+        emit_local(
+            "C10_VIDEO",
+            "REJECT",
+            observed=str(error),
+            fix="Restore a decodable video and consistent frame range.",
+        )
+    return ep_findings
 
 
-def evidence(root, sidecar, policy, emit, *, conversion_origin=None):
+def videos(root, sidecar, info, episode, policy, emit, *, cache=None, stream_offset=0):
+    video_streams = [
+        (name, stream)
+        for name, stream in sidecar["openamrobot"]["streams"].items()
+        if "frame" in stream
+    ]
+    if not video_streams:
+        return
+    if cache is not None and stream_offset and len(video_streams) > 1:
+        offset = stream_offset % len(video_streams)
+        ordered = video_streams[offset:] + video_streams[:offset]
+        by_name = {
+            name: _inspect_video_stream(root, stream, name, info, episode, policy, cache)
+            for name, stream in ordered
+        }
+        for name, _ in video_streams:
+            for check_id, status, kwargs in by_name[name]:
+                emit(check_id, status, **kwargs)
+    else:
+        for name, stream in video_streams:
+            for check_id, status, kwargs in _inspect_video_stream(
+                root, stream, name, info, episode, policy, cache
+            ):
+                emit(check_id, status, **kwargs)
+
+
+def evidence(root, sidecar, policy, emit, *, conversion_origin=None, cache=None):
     am = sidecar["openamrobot"]
     approved = policy.get("approved") is True and bool(policy.get("id")) and bool(policy.get("evidence"))
     artifacts = policy.get("artifacts", []) if approved else []
@@ -236,7 +372,7 @@ def evidence(root, sidecar, policy, emit, *, conversion_origin=None):
         emit("C10_PROFILE", "PASS" if source.get("id") == declared_profile else "REJECT",
              observed=declared_profile, expected=source.get("id"),
              fix="Use the recording's actual approved source-profile identity.")
-        verify_artifact(root, source.get("artifact", {}), source.get("artifact", {}).get("sha256"), emit, "source_profile")
+        verify_artifact(root, source.get("artifact", {}), source.get("artifact", {}).get("sha256"), emit, "source_profile", cache=cache)
     references = [("robot_configuration", None, am["provenance"]["robot_configuration_hash"])]
     references += [("stream_configuration", name, stream["configuration_hash"]) for name,stream in am["streams"].items()]
     for kind, name, declared in references:
@@ -244,7 +380,7 @@ def evidence(root, sidecar, policy, emit, *, conversion_origin=None):
         if not matches:
             emit("C10_ARTIFACT", "NOT_VERIFIED", stream=name, observed=declared, expected="immutable source bytes + reviewed hash", fix="Supply an exact-byte artifact reference in the reviewed policy.")
         for artifact in matches:
-            verify_artifact(root, artifact, declared, emit, name)
+            verify_artifact(root, artifact, declared, emit, name, cache=cache)
     for name,stream in am["streams"].items():
         if "calibration" not in stream:
             continue
@@ -256,7 +392,7 @@ def evidence(root, sidecar, policy, emit, *, conversion_origin=None):
             same = (artifact.get("id"), artifact.get("version")) == (cal["id"], cal["version"])
             emit("C10_CALIBRATION", "PASS" if same else "REJECT", stream=name,
                  observed=[cal["id"],cal["version"]], expected=[artifact.get("id"),artifact.get("version")], fix="Bind the recording to its actual versioned calibration artifact.")
-            verify_artifact(root, artifact, artifact.get("sha256"), emit, name)
+            verify_artifact(root, artifact, artifact.get("sha256"), emit, name, cache=cache)
         # A measured residual is evidence, not automatically an approved result.
         acceptance = policy.get("calibration", {}).get(name, {}) if approved else {}
         residual = cal["residual"]
@@ -296,12 +432,20 @@ def evidence(root, sidecar, policy, emit, *, conversion_origin=None):
          fix="Provide a real recorded episode; synthetic fixtures establish QA behavior only.")
 
 
-def verify_artifact(root, artifact, declared, emit, stream):
+def verify_artifact(root, artifact, declared, emit, stream, *, cache=None):
     try:
-        path = inside(root, artifact["path"])
-        if not path.is_file():
-            raise FileNotFoundError(artifact["path"])
-        digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+        if cache is not None:
+            digest = cache.get_artifact_sha256(
+                root,
+                artifact["path"],
+                inside_fn=inside,
+                sha256_fn=hashlib.sha256,
+            )
+        else:
+            path = inside(root, artifact["path"])
+            if not path.is_file():
+                raise FileNotFoundError(artifact["path"])
+            digest = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
         expected = artifact.get("sha256")
         emit("C10_ARTIFACT", "PASS" if digest == expected == declared else "REJECT", stream=stream,
              observed={"bytes_sha256":digest,"declared":declared}, expected=expected,
@@ -312,12 +456,161 @@ def verify_artifact(root, artifact, declared, emit, stream):
         emit("C10_ARTIFACT", "REJECT", stream=stream, observed=str(error), fix="Use an in-dataset artifact path with an explicit SHA-256 identity.")
 
 
-def check_dataset(dataset_path, policy_path=None, episode_indices=None, *, c9_schema_path=None):
+def _check_sidecar_item(
+    task,
+    *,
+    root,
+    schema,
+    info,
+    tasks,
+    episodes,
+    policy,
+    episode_indices,
+    conversion_origin,
+    cache,
+    use_stream_stagger,
+):
+    """Evaluate one C9 episode sidecar cleanly with isolated local findings state."""
+    path_idx, path = task
+    source_rel = str(path.relative_to(root))
+    ep_context = {"episode": None, "source": source_rel}
+    ep_findings = []
+
+    def emit_ep(
+        check_id,
+        status,
+        observed=None,
+        expected=None,
+        units=None,
+        threshold=None,
+        policy=None,
+        fix="Resolve the reported mismatch.",
+        frame=None,
+        stream=None,
+    ):
+        ep_findings.append(
+            {
+                "check_id": check_id,
+                "status": status,
+                "severity": {
+                    "PASS": "INFO",
+                    "REJECT": "ERROR",
+                    "NOT_VERIFIED": "BLOCKER",
+                }[status],
+                "episode": ep_context["episode"],
+                "frame": frame,
+                "stream": stream,
+                "observed": observed,
+                "expected": expected,
+                "units": units,
+                "threshold": threshold,
+                "policy": policy,
+                "fix": fix,
+                "source": ep_context["source"],
+            }
+        )
+
+    try:
+        sidecar = load_data(inside(root, path))
+        validator = Draft202012Validator(schema)
+        errors = sorted(validator.iter_errors(sidecar), key=lambda e: str(e.path))
+        if errors:
+            emit_ep(
+                "C10_SCHEMA",
+                "REJECT",
+                observed=[{"path": list(e.path), "message": e.message} for e in errors],
+                fix="Conform the sidecar to the unchanged accepted C9 v1 schema.",
+            )
+            return ("schema_error", ep_findings, None)
+        preserve_clock_precision(path, sidecar)
+        index = sidecar["native_lerobot"]["episode_index"]
+        if episode_indices is not None and index not in episode_indices:
+            return ("skipped", [], None)
+        ep_context["episode"] = index
+        emit_ep("C10_SCHEMA", "PASS", observed=source_rel)
+        schema_pass = ep_findings.pop()
+
+        episode = episodes.get(index, {"episode_index": index})
+        rows = (
+            read_rows(root, info, episode, emit_ep, set(episodes), cache=cache)
+            if index in episodes
+            else None
+        )
+        native = {"info": info, "tasks": tasks, "episode": episode, "rows": rows}
+        metrics = check_episode(sidecar, native, policy, emit_ep)
+        if rows is not None:
+            covered = {row.get("frame_index") for row in rows} & {
+                sample["frame_index"] for sample in sidecar["openamrobot"]["samples"]
+            }
+            length = episode.get("length")
+            metrics["native_frame_coverage"] = {
+                "native_frames_loaded": len(rows),
+                "covered_native_frames": len(covered),
+                "expected_native_length": length,
+                "fraction": (
+                    len(covered) / length
+                    if isinstance(length, int) and length > 0
+                    else None
+                ),
+            }
+        videos(
+            root,
+            sidecar,
+            info,
+            episode,
+            policy,
+            emit_ep,
+            cache=cache,
+            stream_offset=path_idx if use_stream_stagger else 0,
+        )
+        evidence(
+            root,
+            sidecar,
+            policy,
+            emit_ep,
+            conversion_origin=conversion_origin,
+            cache=cache,
+        )
+        payload = {
+            "index": index,
+            "schema_pass": schema_pass,
+            "findings": ep_findings,
+            "metrics": metrics,
+            "binding": {
+                key: sidecar["native_lerobot"][key]
+                for key in (
+                    "dataset_id",
+                    "dataset_revision",
+                    "episode_id",
+                    "episode_index",
+                )
+            },
+            "data_origin": sidecar["openamrobot"]["provenance"]["data_origin"],
+            "sidecar": {
+                "path": source_rel,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            },
+        }
+        return ("ok", payload, None)
+    except Exception as exc:  # noqa: BLE001 - re-raised in deterministic paths order
+        return ("error", exc, ep_context)
+
+
+def check_dataset(
+    dataset_path,
+    policy_path=None,
+    episode_indices=None,
+    *,
+    c9_schema_path=None,
+    workers=1,
+):
+    if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+        raise ValueError("workers must be a positive integer")
     root = Path(dataset_path).resolve()
     findings, reports = [], []
     provenance = {"c9_contract": None, "policy": None,
                   "checker_files_sha256": {name: hashlib.sha256((Path(__file__).parent / name).read_bytes()).hexdigest()
-                                           for name in ("episode.py", "semantics.py", "strict_io.py", "contract.py", "handoff.py", "video.py")}}
+                                           for name in ("episode.py", "semantics.py", "strict_io.py", "contract.py", "handoff.py", "video.py", "cache.py")}}
     context = {"episode":None, "source": None}
     def emit(check_id,status,observed=None,expected=None,units=None,threshold=None,policy=None,fix="Resolve the reported mismatch.",frame=None,stream=None):
         findings.append(dict(check_id=check_id,status=status,severity={"PASS":"INFO","REJECT":"ERROR","NOT_VERIFIED":"BLOCKER"}[status],
@@ -372,7 +665,7 @@ def check_dataset(dataset_path, policy_path=None, episode_indices=None, *, c9_sc
         provenance["policy"] = {"id": policy.get("id"), "evidence": policy.get("evidence"),
                                 "approved": policy.get("approved") is True,
                                 "sha256": hashlib.sha256(Path(policy_path).read_bytes()).hexdigest() if policy_path else None}
-        validator = Draft202012Validator(schema)
+        Draft202012Validator(schema)
         paths = sorted(p for p in (root / "meta/openamrobot/episodes").glob("episode-*") if p.suffix in (".json",".yaml",".yml"))
         if not paths:
             raise FileNotFoundError("No C9 sidecars at meta/openamrobot/episodes/episode-*.(json|yaml|yml)")
@@ -392,43 +685,70 @@ def check_dataset(dataset_path, policy_path=None, episode_indices=None, *, c9_sc
             info,tasks,episodes = {},{},{}
             emit("C10_NATIVE_METADATA","REJECT",observed=str(error),fix="Provide valid native info/task/episode metadata without duplicate identities.")
         seen = set()
-        for path in paths:
-            context.update(episode=None, source=str(path.relative_to(root)))
-            sidecar = load_data(inside(root,path))
-            errors = sorted(validator.iter_errors(sidecar),key=lambda e:str(e.path))
-            if errors:
-                emit("C10_SCHEMA","REJECT",observed=[{"path":list(e.path),"message":e.message} for e in errors],fix="Conform the sidecar to the unchanged accepted C9 v1 schema.")
+        cache = _RunCache()
+        indexed_paths = list(enumerate(paths))
+
+        def run_item(item):
+            return _check_sidecar_item(
+                item,
+                root=root,
+                schema=schema,
+                info=info,
+                tasks=tasks,
+                episodes=episodes,
+                policy=policy,
+                episode_indices=episode_indices,
+                conversion_origin=conversion_origin,
+                cache=cache,
+                use_stream_stagger=workers > 1,
+            )
+
+        if workers > 1 and len(indexed_paths) > 1:
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                results = list(executor.map(run_item, indexed_paths))
+        else:
+            results = [run_item(item) for item in indexed_paths]
+
+        for kind, payload, err_ctx in results:
+            if kind == "error":
+                context.update(err_ctx)
+                raise payload
+            if kind == "schema_error":
+                findings.extend(payload)
                 continue
-            preserve_clock_precision(path, sidecar)
-            index = sidecar["native_lerobot"]["episode_index"]
-            if episode_indices is not None and index not in episode_indices:
+            if kind == "skipped":
                 continue
-            context["episode"] = index
-            emit("C10_SCHEMA","PASS",observed=str(path.relative_to(root)))
+            index = payload["index"]
+            context.update(episode=index, source=payload["sidecar"]["path"])
+            findings.append(payload["schema_pass"])
             if index in seen:
-                emit("C10_NATIVE_METADATA","REJECT",observed=index,expected="one sidecar per episode",fix="Remove duplicate episode sidecars from the recording export.")
+                emit(
+                    "C10_NATIVE_METADATA",
+                    "REJECT",
+                    observed=index,
+                    expected="one sidecar per episode",
+                    fix="Remove duplicate episode sidecars from the recording export.",
+                )
             seen.add(index)
-            episode = episodes.get(index,{"episode_index":index})
-            rows = read_rows(root,info,episode,emit,set(episodes)) if index in episodes else None
-            native = {"info":info,"tasks":tasks,"episode":episode,"rows":rows}
-            metrics = check_episode(sidecar,native,policy,emit)
-            if rows is not None:
-                covered = set(row.get("frame_index") for row in rows) & set(sample["frame_index"] for sample in sidecar["openamrobot"]["samples"])
-                length = episode.get("length")
-                metrics["native_frame_coverage"] = {
-                    "native_frames_loaded":len(rows),"covered_native_frames":len(covered),
-                    "expected_native_length":length,
-                    "fraction":len(covered)/length if isinstance(length,int) and length > 0 else None}
-            videos(root,sidecar,info,episode,policy,emit)
-            evidence(root,sidecar,policy,emit,conversion_origin=conversion_origin)
+            findings.extend(payload["findings"])
             episode_findings = [f for f in findings if f["episode"] == index]
-            episode_status = "REJECT" if any(f["status"] == "REJECT" for f in episode_findings) else "NOT_VERIFIED" if any(f["status"] == "NOT_VERIFIED" for f in episode_findings) else "PASS"
-            reports.append({"episode_index":index,"status":episode_status,"metrics":metrics,
-                            "binding": {key: sidecar["native_lerobot"][key] for key in
-                                        ("dataset_id", "dataset_revision", "episode_id", "episode_index")},
-                            "data_origin": sidecar["openamrobot"]["provenance"]["data_origin"],
-                            "sidecar": {"path": str(path.relative_to(root)),
-                                        "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}})
+            episode_status = (
+                "REJECT"
+                if any(f["status"] == "REJECT" for f in episode_findings)
+                else "NOT_VERIFIED"
+                if any(f["status"] == "NOT_VERIFIED" for f in episode_findings)
+                else "PASS"
+            )
+            reports.append(
+                {
+                    "episode_index": index,
+                    "status": episode_status,
+                    "metrics": payload["metrics"],
+                    "binding": payload["binding"],
+                    "data_origin": payload["data_origin"],
+                    "sidecar": payload["sidecar"],
+                }
+            )
         context["episode"] = None
         context["source"] = None
         expected = set(episodes) if episode_indices is None else set(episode_indices)
@@ -461,7 +781,15 @@ def main(argv=None):
     parser.add_argument("--policy",type=Path)
     parser.add_argument("--episode",action="append",type=int)
     parser.add_argument("--c9-schema", type=Path, help="Canonical C9 v1 schema from openamrobot-interfaces")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of worker threads for C10 episode QA (default: 1)",
+    )
     args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error("--workers must be a positive integer")
     if args.policy and args.report.resolve() == args.policy.resolve():
         parser.error("--report must not overwrite the reviewed policy")
     if args.c9_schema and args.report.resolve() == args.c9_schema.resolve():
@@ -472,7 +800,13 @@ def main(argv=None):
         pass
     else:
         parser.error("--report must be outside the read-only dataset")
-    report = check_dataset(args.dataset_path,args.policy,args.episode, c9_schema_path=args.c9_schema)
+    report = check_dataset(
+        args.dataset_path,
+        args.policy,
+        args.episode,
+        c9_schema_path=args.c9_schema,
+        workers=args.workers,
+    )
     try:
         args.report.write_text(json.dumps(report,indent=2,sort_keys=True,allow_nan=False)+"\n")
     except (OSError,ValueError) as error:

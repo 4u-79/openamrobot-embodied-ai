@@ -31,6 +31,7 @@ def evaluate_c11(
     *,
     input_manifest_path=None,
     policy_path=None,
+    qa_workers: int = 1,
 ):
     if mode not in ("offline", "rollout", "both"):
         raise ValueError("Unsupported evaluation mode")
@@ -52,6 +53,7 @@ def evaluate_c11(
             allow_synthetic_eval,
             input_manifest_path=manifest_copy,
             policy_path=policy_copy,
+            workers=qa_workers,
         )
         checkpoint_hash = file_sha256(checkpoint_path)
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
@@ -157,7 +159,15 @@ def main(argv=None):
     parser.add_argument("--allow-synthetic-eval", action="store_true")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--ensemble-lambda", type=float, default=0.01)
+    parser.add_argument(
+        "--qa-workers",
+        type=int,
+        default=1,
+        help="Parallel worker threads for the C10 pre-flight QA gate (default: 1)",
+    )
     args = parser.parse_args(argv)
+    if args.qa_workers < 1:
+        parser.error("--qa-workers must be a positive integer")
     logging.basicConfig(level=logging.INFO)
     try:
         report = evaluate_c11(
@@ -171,6 +181,7 @@ def main(argv=None):
             args.ensemble_lambda,
             input_manifest_path=args.input_manifest,
             policy_path=args.policy,
+            qa_workers=args.qa_workers,
         )
         return 0 if report["status"] == "COMPLETED" else 2
     except TrainingBlockedError as error:
