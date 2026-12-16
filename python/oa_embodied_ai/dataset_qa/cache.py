@@ -108,7 +108,7 @@ class _RunCache:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
                 check=False,
             )
             if proc.returncode or proc.stderr.strip():
@@ -146,7 +146,7 @@ class _RunCache:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=300,
                 check=False,
             )
             if decoded.returncode or decoded.stderr.strip():
