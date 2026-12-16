@@ -32,6 +32,7 @@ def evaluate_c11(
     input_manifest_path=None,
     policy_path=None,
     qa_workers: int = 1,
+    qa_batch_size: int | None = 25,
 ):
     if mode not in ("offline", "rollout", "both"):
         raise ValueError("Unsupported evaluation mode")
@@ -54,6 +55,7 @@ def evaluate_c11(
             input_manifest_path=manifest_copy,
             policy_path=policy_copy,
             workers=qa_workers,
+            qa_batch_size=qa_batch_size,
         )
         checkpoint_hash = file_sha256(checkpoint_path)
         checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
@@ -165,9 +167,17 @@ def main(argv=None):
         default=1,
         help="Parallel worker threads for the C10 pre-flight QA gate (default: 1)",
     )
+    parser.add_argument(
+        "--qa-batch-size",
+        type=int,
+        default=25,
+        help="Max episodes per C10 pre-flight QA gate batch (default: 25)",
+    )
     args = parser.parse_args(argv)
     if args.qa_workers < 1:
         parser.error("--qa-workers must be a positive integer")
+    if args.qa_batch_size < 1:
+        parser.error("--qa-batch-size must be a positive integer")
     logging.basicConfig(level=logging.INFO)
     try:
         report = evaluate_c11(
@@ -182,6 +192,7 @@ def main(argv=None):
             input_manifest_path=args.input_manifest,
             policy_path=args.policy,
             qa_workers=args.qa_workers,
+            qa_batch_size=args.qa_batch_size,
         )
         return 0 if report["status"] == "COMPLETED" else 2
     except TrainingBlockedError as error:
