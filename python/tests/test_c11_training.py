@@ -6,6 +6,7 @@ import json
 import subprocess
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 import yaml
@@ -885,3 +886,255 @@ def test_dataset_probe_video_timeout_is_300s(
         oa_dataset._PROBE_CACHE.clear()
         oa_dataset._PROBE_CACHE.update(saved_cache)
         oa_dataset.release_capture_cache()
+
+
+def test_parallel_camera_decode_prefetch_and_close_equivalence(
+    synthetic_inputs, tiny_config
+):
+    from oa_embodied_ai.training.dataset import (
+        EpisodeWindowSampler,
+        extract_video_frame,
+        release_capture_cache,
+    )
+
+    root, _, _ = synthetic_inputs
+    ep_files = find_episode_parquet_files(root)
+    ds = MultiCameraACTDataset(root, ep_files, tiny_config, max_cached_episodes=2)
+    try:
+        # Compare 4-thread parallel camera decode against direct sequential single-frame decode.
+        for ep_idx in [e.episode_index for e in ep_files]:
+            frames_by_cam = ds._get_or_load_episode_frames(ep_idx)
+            assert list(frames_by_cam.keys()) == list(ds.camera_keys)
+            ep_samples = [s for s in ds.samples if s["episode_index"] == ep_idx]
+            for s in ep_samples:
+                t = s["time_step"]
+                for key in ds.camera_keys:
+                    vpath, positions = s["video_map"][key]
+                    raw_chw = torch.from_numpy(
+                        extract_video_frame(vpath, positions[t])
+                        .transpose(2, 0, 1)
+                        .copy()
+                    )
+                    direct_uint8 = ds.preprocessor.resize_transform(raw_chw).numpy()
+                    assert (
+                        int(
+                            np.abs(
+                                frames_by_cam[key][t].astype(int)
+                                - direct_uint8.astype(int)
+                            ).max()
+                        )
+                        == 0
+                    )
+
+        # Background prefetch populates cache cleanly within max_cached_episodes budget.
+        sampler = EpisodeWindowSampler(
+            ds, window_size=1, seed=42, prefetch_next_window=True
+        )
+        sampled = list(sampler)
+        assert sorted(sampled) == list(range(len(ds)))
+        assert len(ds._episode_frame_cache) <= ds.max_cached_episodes
+    finally:
+        ds.close()
+        assert len(ds._episode_frame_cache) == 0
+        release_capture_cache()
+
+
+def test_rolling_atomic_checkpoints_policy_provenance_and_no_bloat(
+    synthetic_inputs, tiny_config, tmp_path
+):
+    root, policy, manifest = synthetic_inputs
+    pol_data = load_data(policy)
+    pol_data["id"] = "gym-dummy-run/test-policy/abc123"
+    pol_data["evidence"] = "gym-dummy-run: unreviewed test evidence string"
+    policy.write_text(json.dumps(pol_data, indent=2), encoding="utf-8")
+    manifest_data = load_data(manifest)
+    manifest_data["policy_sha256"] = file_sha256(policy)
+    manifest.write_text(json.dumps(manifest_data, indent=2), encoding="utf-8")
+
+    tiny_config.epochs = 3
+    tiny_config.batch_size = 1
+    tiny_config.ema_decay = 0.9
+    tiny_config.save_best_checkpoint = True
+
+    out_dir = tmp_path / "rolling_run"
+    summary = train_act(
+        root,
+        tiny_config,
+        output_dir=out_dir,
+        smoke_test=False,
+        allow_synthetic_eval=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+        checkpoint_every_steps=2,
+    )
+    assert summary["status"] == "COMPLETED"
+    pt_names = {p.name for p in out_dir.glob("*.pt")}
+    assert pt_names == {
+        "act_policy_resume_latest.pt",
+        "act_policy_last.pt",
+        "act_policy_best.pt",
+        "act_policy_ema.pt",
+    }
+    assert list(out_dir.glob("act_policy_epoch_*.pt")) == []
+    assert list(out_dir.glob("*.tmp")) == []
+    for name in pt_names:
+        sha_file = out_dir / f"{name}.sha256"
+        assert sha_file.is_file()
+        assert sha_file.read_text(encoding="utf-8").strip() == file_sha256(
+            out_dir / name
+        )
+
+    metrics_lines = (
+        (out_dir / "epoch_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    assert len(metrics_lines) == 3
+    assert [json.loads(line)["epoch"] for line in metrics_lines] == [1, 2, 3]
+
+    card = json.loads((out_dir / "model_card.json").read_text(encoding="utf-8"))
+    prov = card["provenance"]
+    assert prov["c10_policy_id"] == "gym-dummy-run/test-policy/abc123"
+    assert prov["c10_policy_sha256"] == manifest_data["policy_sha256"]
+    assert (
+        prov["c10_policy_evidence"] == "gym-dummy-run: unreviewed test evidence string"
+    )
+    card_md = (out_dir / "model_card.md").read_text(encoding="utf-8")
+    assert "gym-dummy-run/test-policy/abc123" in card_md
+    assert "gym-dummy-run: unreviewed test evidence string" in card_md
+
+
+def test_mid_epoch_resume_skips_completed_batches_without_decode(
+    synthetic_inputs, tiny_config, tmp_path, monkeypatch
+):
+    from oa_embodied_ai.training.dataset import SeededEpochSampler
+
+    root, policy, manifest = synthetic_inputs
+    tiny_config.epochs = 2
+    tiny_config.batch_size = 1
+    tiny_config.ema_decay = 0.9
+    tiny_config.seed = 42
+
+    out_dir = tmp_path / "resume_run"
+    orig_step = torch.optim.AdamW.step
+    step_calls = {"count": 0}
+
+    def crash_on_second_step(self, closure=None):
+        step_calls["count"] += 1
+        if step_calls["count"] == 2:
+            raise RuntimeError("Simulated mid-epoch crash before step 2 completes")
+        return orig_step(self, closure)
+
+    monkeypatch.setattr(torch.optim.AdamW, "step", crash_on_second_step)
+    with pytest.raises(RuntimeError, match="Simulated mid-epoch crash"):
+        train_act(
+            root,
+            tiny_config,
+            output_dir=out_dir,
+            smoke_test=False,
+            allow_synthetic_eval=True,
+            input_manifest_path=manifest,
+            policy_path=policy,
+            checkpoint_every_steps=1,
+        )
+    monkeypatch.undo()
+
+    resume_ckpt = out_dir / "act_policy_resume_latest.pt"
+    assert resume_ckpt.is_file()
+    payload = torch.load(resume_ckpt, map_location="cpu", weights_only=True)
+    assert payload["epoch"] == 0
+    assert payload["step_in_epoch"] == 1
+    assert payload["global_step"] == 1
+
+    # Leave a stray .tmp file to verify resume cleans it up cleanly.
+    (out_dir / "interrupted.pt.tmp").write_text("leftover", encoding="utf-8")
+
+    # Identify exact epoch-0 sample index that must be skipped without decoding.
+    ep0_expected_order = list(SeededEpochSampler(2, seed=42))
+    skipped_idx = ep0_expected_order[0]
+    first_epoch_decoded: list[int] = []
+    orig_getitem = MultiCameraACTDataset.__getitem__
+
+    def tracked_getitem(self, idx):
+        if self.is_train and len(first_epoch_decoded) < 1:
+            first_epoch_decoded.append(idx)
+        return orig_getitem(self, idx)
+
+    monkeypatch.setattr(MultiCameraACTDataset, "__getitem__", tracked_getitem)
+    summary = train_act(
+        root,
+        tiny_config,
+        output_dir=out_dir,
+        smoke_test=False,
+        allow_synthetic_eval=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+        checkpoint_every_steps=1,
+        resume_path=resume_ckpt,
+    )
+    assert first_epoch_decoded == [ep0_expected_order[1]]
+    assert skipped_idx not in first_epoch_decoded
+    assert list(out_dir.glob("*.tmp")) == []
+    assert [row["epoch"] for row in summary["epoch_history"]] == [1, 2]
+    assert summary["epoch_history"][-1]["global_step"] == 4
+
+    # Mismatched resume checkpoint must fail closed.
+    bad_ckpt = tmp_path / "bad_resume.pt"
+    bad_payload = dict(payload)
+    bad_payload["config"] = dict(payload["config"], state_dim=999)
+    torch.save(bad_payload, bad_ckpt)
+    with pytest.raises(ValueError, match="state_dim"):
+        train_act(
+            root,
+            tiny_config,
+            output_dir=out_dir,
+            smoke_test=False,
+            allow_synthetic_eval=True,
+            input_manifest_path=manifest,
+            policy_path=policy,
+            resume_path=bad_ckpt,
+        )
+
+
+def test_mixed_precision_bf16_validation_and_c9_actor_compatibility(
+    synthetic_inputs, tiny_config, tmp_path
+):
+    from oa_embodied_ai.training.c9_actor import make_c11_act_actor
+    from oa_embodied_ai.training.config import ACTConfig
+
+    cfg_bad = ACTConfig(mixed_precision="fp16")
+    with pytest.raises(ValueError, match="mixed_precision"):
+        cfg_bad.validate()
+
+    root, policy, manifest = synthetic_inputs
+    tiny_config.mixed_precision = "bf16"
+    tiny_config.device = "cuda" if torch.cuda.is_available() else "cpu"
+    tiny_config.ema_decay = 0.9
+    tiny_config.epochs = 2
+    tiny_config.validate()
+
+    out_dir = tmp_path / "bf16_run"
+    summary = train_act(
+        root,
+        tiny_config,
+        output_dir=out_dir,
+        smoke_test=False,
+        allow_synthetic_eval=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+    )
+    assert summary["status"] == "COMPLETED"
+    ema_ckpt = out_dir / "act_policy_ema.pt"
+    best_ckpt = out_dir / "act_policy_best.pt"
+    for ckpt in (ema_ckpt, best_ckpt):
+        data = torch.load(ckpt, map_location="cpu", weights_only=True)
+        for tensor in data["model_state_dict"].values():
+            if torch.is_floating_point(tensor):
+                assert tensor.dtype == torch.float32
+
+    actor = make_c11_act_actor(str(ema_ckpt), device="cpu", query_stride=2)
+    dummy_obs = {
+        "observation.state": np.zeros((16,), dtype=np.float32),
+        **{k: np.zeros((32, 32, 3), dtype=np.uint8) for k in tiny_config.camera_keys},
+    }
+    action = actor.act(dummy_obs)
+    assert action.shape == (16,)
+    assert np.isfinite(action).all()

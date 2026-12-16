@@ -113,6 +113,7 @@ class ACTConfig:
     eval_split: float = 0.2
     seed: int = 42
     device: str = "cpu"
+    mixed_precision: str = "fp32"
 
     # v0.2: Normalization, optimization hygiene, EMA & control-rate binding
     normalize_inputs: bool = True
@@ -263,6 +264,8 @@ class ACTConfig:
             raise ValueError("warmup_steps must be a non-negative integer")
         if self.lr_schedule not in ("constant", "cosine"):
             raise ValueError("lr_schedule must be 'constant' or 'cosine'")
+        if self.mixed_precision not in ("fp32", "bf16"):
+            raise ValueError("mixed_precision must be 'fp32' or 'bf16'")
         if (
             isinstance(self.min_lr_ratio, bool)
             or not isinstance(self.min_lr_ratio, (int, float))
@@ -596,6 +599,7 @@ def load_config(path: str | Path) -> ACTConfig:
         cfg.eval_split = t.get("eval_split", cfg.eval_split)
         cfg.seed = t.get("seed", cfg.seed)
         cfg.device = t.get("device", cfg.device)
+        cfg.mixed_precision = t.get("mixed_precision", cfg.mixed_precision)
         cfg.normalize_inputs = t.get("normalize_inputs", cfg.normalize_inputs)
         cfg.normalize_actions = t.get("normalize_actions", cfg.normalize_actions)
         cfg.norm_eps = t.get("norm_eps", cfg.norm_eps)
@@ -694,6 +698,7 @@ def save_config(config: ACTConfig, path: str | Path) -> None:
             "eval_split": config.eval_split,
             "seed": config.seed,
             "device": config.device,
+            "mixed_precision": config.mixed_precision,
             "normalize_inputs": config.normalize_inputs,
             "normalize_actions": config.normalize_actions,
             "norm_eps": config.norm_eps,

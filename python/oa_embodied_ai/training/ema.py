@@ -45,6 +45,15 @@ class ModelEMA:
         """Return a cloned state_dict of the EMA shadow tensors."""
         return {name: tensor.clone() for name, tensor in self.shadow.items()}
 
+    def load_state_dict(self, state_dict: dict[str, torch.Tensor]) -> None:
+        """Restore EMA shadow tensors from a saved state_dict."""
+        if set(state_dict.keys()) != set(self.shadow.keys()):
+            raise ValueError("EMA state_dict keys do not match model shadow keys")
+        for name, target in self.shadow.items():
+            target.copy_(
+                state_dict[name].detach().to(device=target.device, dtype=target.dtype)
+            )
+
     @contextmanager
     def applied_to(self, model: nn.Module) -> Iterator[None]:
         """Temporarily swap EMA shadow weights onto model, restoring originals afterwards."""

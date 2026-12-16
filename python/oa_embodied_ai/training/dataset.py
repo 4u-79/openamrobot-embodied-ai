@@ -19,8 +19,10 @@ import logging
 import math
 import random
 import subprocess
+import threading
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -219,8 +221,9 @@ def partition_episodes(episode_paths, eval_split=0.2, seed=42):
     return train, val, [e.episode_index for e in train], [e.episode_index for e in val]
 
 
-_CAPTURE_CACHE: dict[tuple[int, str], Any] = {}
-_MAX_CACHED_CAPTURES = 16
+_CAPTURE_CACHE_LOCK = threading.Lock()
+_CAPTURE_CACHE: dict[tuple[int, int, str], Any] = {}
+_MAX_CACHED_CAPTURES = 32
 
 
 def release_capture_cache(prefix: str | None = None) -> None:
@@ -235,22 +238,27 @@ def release_capture_cache(prefix: str | None = None) -> None:
         else (OSError, RuntimeError, AttributeError)
     )
 
-    if prefix is None:
-        to_remove = list(_CAPTURE_CACHE.keys())
-    else:
-        norm_prefix = os.path.normcase(os.path.abspath(prefix))
-        to_remove = [
-            k
-            for k in list(_CAPTURE_CACHE.keys())
-            if norm_prefix in os.path.normcase(os.path.abspath(k[1])) or prefix in k[1]
-        ]
-    for k in to_remove:
-        cap = _CAPTURE_CACHE.pop(k, None)
-        if cap is not None:
-            try:
-                cap.release()
-            except release_errors as exc:
-                LOG.debug("Failed to release capture handle %s: %s", k, exc)
+    popped: list[tuple[tuple[int, int, str], Any]] = []
+    with _CAPTURE_CACHE_LOCK:
+        if prefix is None:
+            to_remove = list(_CAPTURE_CACHE.keys())
+        else:
+            norm_prefix = os.path.normcase(os.path.abspath(prefix))
+            to_remove = [
+                k
+                for k in list(_CAPTURE_CACHE.keys())
+                if norm_prefix in os.path.normcase(os.path.abspath(k[-1]))
+                or prefix in k[-1]
+            ]
+        for k in to_remove:
+            cap = _CAPTURE_CACHE.pop(k, None)
+            if cap is not None:
+                popped.append((k, cap))
+    for k, cap in popped:
+        try:
+            cap.release()
+        except release_errors as exc:
+            LOG.debug("Failed to release capture handle %s: %s", k, exc)
 
 
 def extract_video_frame(video_path, frame_idx):
@@ -259,17 +267,21 @@ def extract_video_frame(video_path, frame_idx):
 
     import cv2
 
-    key = (os.getpid(), str(video_path))
-    cap = _CAPTURE_CACHE.get(key)
+    key = (os.getpid(), threading.get_ident(), str(video_path))
+    with _CAPTURE_CACHE_LOCK:
+        cap = _CAPTURE_CACHE.get(key)
     if cap is None or not cap.isOpened():
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
             cap.release()
             raise ValueError(f"Cannot open camera video: {video_path}")
-        if len(_CAPTURE_CACHE) >= _MAX_CACHED_CAPTURES:
-            _, oldest = _CAPTURE_CACHE.popitem()
-            oldest.release()
-        _CAPTURE_CACHE[key] = cap
+        evicted_cap = None
+        with _CAPTURE_CACHE_LOCK:
+            if len(_CAPTURE_CACHE) >= _MAX_CACHED_CAPTURES:
+                _, evicted_cap = _CAPTURE_CACHE.popitem()
+            _CAPTURE_CACHE[key] = cap
+        if evicted_cap is not None:
+            evicted_cap.release()
     current_pos = round(cap.get(cv2.CAP_PROP_POS_FRAMES))
     if current_pos != frame_idx:
         cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
@@ -279,7 +291,8 @@ def extract_video_frame(video_path, frame_idx):
         or frame is None
         or round(cap.get(cv2.CAP_PROP_POS_FRAMES)) != frame_idx + 1
     ):
-        _CAPTURE_CACHE.pop(key, None)
+        with _CAPTURE_CACHE_LOCK:
+            _CAPTURE_CACHE.pop(key, None)
         cap.release()
         raise ValueError(f"Cannot decode camera frame {frame_idx}: {video_path}")
     return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -397,7 +410,7 @@ class MultiCameraACTDataset(Dataset):
         normalize_images: bool | None = None,
         is_train: bool = False,
         aug_seed: int | None = None,
-        max_cached_episodes: int = 6,
+        max_cached_episodes: int = 8,
     ):
         config.validate()
         import cv2  # noqa: F401 - require the actual training decoder before model startup
@@ -415,11 +428,18 @@ class MultiCameraACTDataset(Dataset):
         self.config = config
         self.chunk_size = config.chunk_size
         self.camera_keys = list(config.camera_keys)
+        self.load_images = bool(load_images)
         self.is_train = bool(is_train)
         self.max_cached_episodes = max_cached_episodes
         self._episode_frame_cache: OrderedDict[int, dict[str, np.ndarray]] = (
             OrderedDict()
         )
+        self._cache_lock = threading.Lock()
+        self._inflight: dict[int, threading.Event] = {}
+        self._cam_executor: ThreadPoolExecutor | None = None
+        self._prefetch_executor: ThreadPoolExecutor | None = None
+        self._closed = False
+        self._episode_video_maps: dict[int, dict[str, tuple[Path, list[int]]]] = {}
         use_norm = (
             bool(config.image_imagenet_norm)
             if normalize_images is None
@@ -570,6 +590,7 @@ class MultiCameraACTDataset(Dataset):
                 key: _video_binding(self.dataset_path, info, episode, key)
                 for key in self.camera_keys
             }
+            self._episode_video_maps[index] = videos
             self.episodes_data.append(
                 {
                     "episode_index": index,
@@ -604,38 +625,142 @@ class MultiCameraACTDataset(Dataset):
     def __len__(self):
         return len(self.samples)
 
+    def _decode_single_camera_episode(
+        self,
+        path: Path,
+        positions: list[int],
+    ) -> np.ndarray:
+        target_h, target_w = self.preprocessor.image_size
+        decoded_frames = [
+            extract_video_frame(path, pos).transpose(2, 0, 1) for pos in positions
+        ]
+        raw_batch = torch.from_numpy(np.stack(decoded_frames, axis=0)).contiguous()
+        if raw_batch.shape[-2:] != (target_h, target_w):
+            resized_batch = self.preprocessor.resize_transform(raw_batch)
+        else:
+            resized_batch = raw_batch
+        return np.ascontiguousarray(resized_batch.numpy(), dtype=np.uint8)
+
     def _get_or_load_episode_frames(
         self,
         episode_index: int,
-        video_map: dict[str, tuple[Path, list[int]]],
+        video_map: dict[str, tuple[Path, list[int]]] | None = None,
     ) -> dict[str, np.ndarray]:
-        cached = self._episode_frame_cache.get(episode_index)
-        if cached is not None:
-            self._episode_frame_cache.move_to_end(episode_index)
-            return cached
+        if video_map is None:
+            video_map = self._episode_video_maps[episode_index]
 
-        target_h, target_w = self.preprocessor.image_size
-        episode_frames: dict[str, np.ndarray] = {}
-        for key in self.camera_keys:
-            path, positions = video_map[key]
-            # Decode positions sequentially (single seek at k=0, then cap.read())
-            decoded_frames = [
-                extract_video_frame(path, pos).transpose(2, 0, 1) for pos in positions
-            ]
-            raw_batch = torch.from_numpy(np.stack(decoded_frames, axis=0)).contiguous()
-            if raw_batch.shape[-2:] != (target_h, target_w):
-                resized_batch = self.preprocessor.resize_transform(raw_batch)
+        own_event: threading.Event | None = None
+        while True:
+            wait_event: threading.Event | None = None
+            with self._cache_lock:
+                cached = self._episode_frame_cache.get(episode_index)
+                if cached is not None:
+                    self._episode_frame_cache.move_to_end(episode_index)
+                    return cached
+                wait_event = self._inflight.get(episode_index)
+                if wait_event is None:
+                    own_event = threading.Event()
+                    self._inflight[episode_index] = own_event
+                    cam_executor = None
+                    if len(self.camera_keys) > 1 and not self._closed:
+                        if self._cam_executor is None:
+                            self._cam_executor = ThreadPoolExecutor(
+                                max_workers=len(self.camera_keys)
+                            )
+                        cam_executor = self._cam_executor
+                    break
+            wait_event.wait()
+
+        episode_frames: dict[str, np.ndarray] | None = None
+        evicted = False
+        try:
+            if len(self.camera_keys) > 1 and cam_executor is not None:
+                futures = {
+                    key: cam_executor.submit(
+                        self._decode_single_camera_episode,
+                        video_map[key][0],
+                        video_map[key][1],
+                    )
+                    for key in self.camera_keys
+                }
+                episode_frames = {
+                    key: futures[key].result() for key in self.camera_keys
+                }
             else:
-                resized_batch = raw_batch
-            episode_frames[key] = np.ascontiguousarray(
-                resized_batch.numpy(), dtype=np.uint8
-            )
-
-        self._episode_frame_cache[episode_index] = episode_frames
-        while len(self._episode_frame_cache) > self.max_cached_episodes:
-            self._episode_frame_cache.popitem(last=False)
-            gc.collect()
+                episode_frames = {
+                    key: self._decode_single_camera_episode(
+                        video_map[key][0], video_map[key][1]
+                    )
+                    for key in self.camera_keys
+                }
+        finally:
+            with self._cache_lock:
+                if (
+                    episode_frames is not None
+                    and not self._closed
+                    and self.max_cached_episodes > 0
+                ):
+                    self._episode_frame_cache[episode_index] = episode_frames
+                    self._episode_frame_cache.move_to_end(episode_index)
+                    while len(self._episode_frame_cache) > self.max_cached_episodes:
+                        self._episode_frame_cache.popitem(last=False)
+                        evicted = True
+                self._inflight.pop(episode_index, None)
+                if own_event is not None:
+                    own_event.set()
+            if evicted:
+                gc.collect()
+        assert episode_frames is not None
         return episode_frames
+
+    def prefetch_episodes(self, ep_indices: Sequence[int]) -> None:
+        """Asynchronously pre-decode upcoming episodes up to half the cache budget."""
+        if not self.load_images or self.max_cached_episodes <= 0 or self._closed:
+            return
+        budget = max(1, self.max_cached_episodes // 2)
+        with self._cache_lock:
+            if self._closed:
+                return
+            targets = [
+                int(ep_idx)
+                for ep_idx in ep_indices
+                if int(ep_idx) in self._episode_video_maps
+                and int(ep_idx) not in self._episode_frame_cache
+                and int(ep_idx) not in self._inflight
+            ][:budget]
+            if not targets:
+                return
+            if self._prefetch_executor is None:
+                self._prefetch_executor = ThreadPoolExecutor(max_workers=1)
+            executor = self._prefetch_executor
+
+        def _worker(episode_list: list[int]) -> None:
+            for ep_idx in episode_list:
+                if self._closed:
+                    return
+                try:
+                    self._get_or_load_episode_frames(ep_idx)
+                except Exception as exc:  # noqa: BLE001 - main thread re-raises deterministically if needed
+                    LOG.debug("Background prefetch skipped episode %d: %s", ep_idx, exc)
+
+        executor.submit(_worker, targets)
+
+    def close(self) -> None:
+        """Stop background decode workers, clear cached frames, and release VideoCapture handles."""
+        with self._cache_lock:
+            self._closed = True
+            prefetch_exec = self._prefetch_executor
+            self._prefetch_executor = None
+            cam_exec = self._cam_executor
+            self._cam_executor = None
+        if prefetch_exec is not None:
+            prefetch_exec.shutdown(wait=True, cancel_futures=True)
+        if cam_exec is not None:
+            cam_exec.shutdown(wait=True, cancel_futures=True)
+        with self._cache_lock:
+            self._episode_frame_cache.clear()
+        release_capture_cache(str(self.dataset_path))
+        gc.collect()
 
     def __getitem__(self, idx):
         sample = self.samples[idx]
@@ -702,8 +827,9 @@ class EpisodeWindowSampler(torch.utils.data.Sampler[int]):
     def __init__(
         self,
         dataset: MultiCameraACTDataset,
-        window_size: int = 6,
+        window_size: int = 4,
         seed: int = 42,
+        prefetch_next_window: bool = False,
     ) -> None:
         if (
             not isinstance(window_size, int)
@@ -711,9 +837,13 @@ class EpisodeWindowSampler(torch.utils.data.Sampler[int]):
             or window_size < 1
         ):
             raise ValueError("window_size must be a positive integer")
+        self._dataset = dataset
         self.window_size = window_size
         self.seed = int(seed)
+        self.prefetch_next_window = bool(prefetch_next_window)
         self._epoch = 0
+        self._explicit_epoch: int | None = None
+        self._skip_samples = 0
         self._episode_to_indices: dict[int, list[int]] = {}
         for sample_idx, sample in enumerate(dataset.samples):
             self._episode_to_indices.setdefault(sample["episode_index"], []).append(
@@ -722,23 +852,114 @@ class EpisodeWindowSampler(torch.utils.data.Sampler[int]):
         self._episode_keys = list(self._episode_to_indices.keys())
         self._num_samples = len(dataset.samples)
 
+    def set_epoch(self, epoch: int) -> None:
+        """Select a deterministic epoch index for the next iteration."""
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
+            raise ValueError("epoch must be a non-negative integer")
+        self._explicit_epoch = epoch
+
+    def set_skip_samples(self, skip_samples: int) -> None:
+        """Skip the leading ``skip_samples`` yielded indices on the next iteration only."""
+        if (
+            not isinstance(skip_samples, int)
+            or isinstance(skip_samples, bool)
+            or skip_samples < 0
+        ):
+            raise ValueError("skip_samples must be a non-negative integer")
+        self._skip_samples = skip_samples
+
     def __len__(self) -> int:
         return self._num_samples
 
-    def __iter__(self) -> Iterator[int]:
-        rng = random.Random(self.seed + self._epoch)
-        self._epoch += 1
+    def _build_epoch_windows(self, epoch: int) -> list[tuple[list[int], list[int]]]:
+        rng = random.Random(self.seed + epoch)
         ep_order = list(self._episode_keys)
         rng.shuffle(ep_order)
-        ordered_indices: list[int] = []
+        windows: list[tuple[list[int], list[int]]] = []
         for start in range(0, len(ep_order), self.window_size):
             window_eps = ep_order[start : start + self.window_size]
             window_indices: list[int] = []
             for ep_idx in window_eps:
                 window_indices.extend(self._episode_to_indices[ep_idx])
             rng.shuffle(window_indices)
-            ordered_indices.extend(window_indices)
-        return iter(ordered_indices)
+            windows.append((window_eps, window_indices))
+        return windows
+
+    def __iter__(self) -> Iterator[int]:
+        epoch = (
+            self._explicit_epoch if self._explicit_epoch is not None else self._epoch
+        )
+        self._explicit_epoch = None
+        self._epoch = epoch + 1
+        skip = self._skip_samples
+        self._skip_samples = 0
+
+        windows = self._build_epoch_windows(epoch)
+
+        def _iter_indices() -> Iterator[int]:
+            seen = 0
+            for w_idx, (_, window_indices) in enumerate(windows):
+                if seen + len(window_indices) <= skip:
+                    seen += len(window_indices)
+                    continue
+                if self.prefetch_next_window and w_idx + 1 < len(windows):
+                    self._dataset.prefetch_episodes(windows[w_idx + 1][0])
+                for idx in window_indices:
+                    if seen < skip:
+                        seen += 1
+                        continue
+                    seen += 1
+                    yield idx
+
+        return _iter_indices()
+
+
+class SeededEpochSampler(torch.utils.data.Sampler[int]):
+    """Deterministic per-epoch permutation sampler supporting zero-decode resume skip."""
+
+    def __init__(self, num_samples: int, seed: int = 42) -> None:
+        if (
+            not isinstance(num_samples, int)
+            or isinstance(num_samples, bool)
+            or num_samples < 0
+        ):
+            raise ValueError("num_samples must be a non-negative integer")
+        self._num_samples = num_samples
+        self.seed = int(seed)
+        self._epoch = 0
+        self._explicit_epoch: int | None = None
+        self._skip_samples = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        """Select a deterministic epoch index for the next iteration."""
+        if not isinstance(epoch, int) or isinstance(epoch, bool) or epoch < 0:
+            raise ValueError("epoch must be a non-negative integer")
+        self._explicit_epoch = epoch
+
+    def set_skip_samples(self, skip_samples: int) -> None:
+        """Skip the leading ``skip_samples`` yielded indices on the next iteration only."""
+        if (
+            not isinstance(skip_samples, int)
+            or isinstance(skip_samples, bool)
+            or skip_samples < 0
+        ):
+            raise ValueError("skip_samples must be a non-negative integer")
+        self._skip_samples = skip_samples
+
+    def __len__(self) -> int:
+        return self._num_samples
+
+    def __iter__(self) -> Iterator[int]:
+        epoch = (
+            self._explicit_epoch if self._explicit_epoch is not None else self._epoch
+        )
+        self._explicit_epoch = None
+        self._epoch = epoch + 1
+        skip = self._skip_samples
+        self._skip_samples = 0
+        indices = list(range(self._num_samples))
+        random.Random(self.seed + epoch).shuffle(indices)
+        return iter(indices[skip:])
 
 
 def compute_channel_normalization_stats(

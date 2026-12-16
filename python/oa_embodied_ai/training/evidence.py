@@ -173,6 +173,9 @@ def build_model_card(
     action_unit: str | None = None,
     dataset_codebase_version: str | None = None,
     excused_not_verified_checks: list[dict[str, Any]] | None = None,
+    c10_policy_id: str | None = None,
+    c10_policy_sha256: str | None = None,
+    c10_policy_evidence: str | None = None,
 ) -> dict[str, Any]:
     """Assemble an auditable C11 model card with explicit NOT_VERIFIED boundaries."""
     manifest = gate_evidence.get("input_manifest", {})
@@ -187,6 +190,9 @@ def build_model_card(
             "git_commit": provenance.get("git_commit", "unknown"),
             "checkpoint_sha256": checkpoint_sha256,
             "input_manifest_sha256": gate_evidence.get("input_manifest_sha256"),
+            "c10_policy_id": c10_policy_id,
+            "c10_policy_sha256": c10_policy_sha256,
+            "c10_policy_evidence": c10_policy_evidence,
             "dataset_id": manifest.get("dataset_id"),
             "dataset_revision": manifest.get("dataset_revision"),
             "dataset_codebase_version": dataset_codebase_version,
@@ -257,6 +263,9 @@ def write_model_card(output_dir: Path, card: dict[str, Any]) -> tuple[Path, Path
         f"- **Dataset Codebase Version:** `{prov.get('dataset_codebase_version')}`",
         f"- **Checkpoint SHA-256:** `{prov['checkpoint_sha256']}`",
         f"- **Input Manifest SHA-256:** `{prov['input_manifest_sha256']}`",
+        f"- **C10 Policy ID:** `{prov.get('c10_policy_id')}`",
+        f"- **C10 Policy SHA-256:** `{prov.get('c10_policy_sha256')}`",
+        f"- **C10 Policy Evidence:** {prov.get('c10_policy_evidence') or '`none`'}",
         f"- **Robot Configuration Hash:** `{prov['robot_configuration_hash']}`",
         f"- **Git Commit:** `{prov['git_commit']}`",
         f"- **Control Hz / Action Mode / Head:** `{prov['control_hz']}` / `{prov['action_mode']}` / `{prov['action_head']}`",
