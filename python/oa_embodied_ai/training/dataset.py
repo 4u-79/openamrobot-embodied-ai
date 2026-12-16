@@ -13,11 +13,14 @@ Applies ImageNet normalization and temporal chunking (K=100).
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import math
+import random
 import subprocess
-from collections.abc import Sequence
+from collections import OrderedDict
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -311,7 +314,7 @@ def _probe_video(path: Path) -> dict:
         capture_output=True,
         text=True,
         check=True,
-        timeout=60,
+        timeout=300,
     )
     if process.stderr.strip():
         raise ValueError(process.stderr)
@@ -394,18 +397,29 @@ class MultiCameraACTDataset(Dataset):
         normalize_images: bool | None = None,
         is_train: bool = False,
         aug_seed: int | None = None,
+        max_cached_episodes: int = 6,
     ):
         config.validate()
         import cv2  # noqa: F401 - require the actual training decoder before model startup
 
         if not load_images:
             raise ValueError("Visual ACT requires image loading")
+        if (
+            not isinstance(max_cached_episodes, int)
+            or isinstance(max_cached_episodes, bool)
+            or max_cached_episodes < 0
+        ):
+            raise ValueError("max_cached_episodes must be a non-negative integer")
         self.dataset_path = Path(dataset_path).resolve()
         self.episode_paths = list(episode_paths)
         self.config = config
         self.chunk_size = config.chunk_size
         self.camera_keys = list(config.camera_keys)
         self.is_train = bool(is_train)
+        self.max_cached_episodes = max_cached_episodes
+        self._episode_frame_cache: OrderedDict[int, dict[str, np.ndarray]] = (
+            OrderedDict()
+        )
         use_norm = (
             bool(config.image_imagenet_norm)
             if normalize_images is None
@@ -590,6 +604,39 @@ class MultiCameraACTDataset(Dataset):
     def __len__(self):
         return len(self.samples)
 
+    def _get_or_load_episode_frames(
+        self,
+        episode_index: int,
+        video_map: dict[str, tuple[Path, list[int]]],
+    ) -> dict[str, np.ndarray]:
+        cached = self._episode_frame_cache.get(episode_index)
+        if cached is not None:
+            self._episode_frame_cache.move_to_end(episode_index)
+            return cached
+
+        target_h, target_w = self.preprocessor.image_size
+        episode_frames: dict[str, np.ndarray] = {}
+        for key in self.camera_keys:
+            path, positions = video_map[key]
+            # Decode positions sequentially (single seek at k=0, then cap.read())
+            decoded_frames = [
+                extract_video_frame(path, pos).transpose(2, 0, 1) for pos in positions
+            ]
+            raw_batch = torch.from_numpy(np.stack(decoded_frames, axis=0)).contiguous()
+            if raw_batch.shape[-2:] != (target_h, target_w):
+                resized_batch = self.preprocessor.resize_transform(raw_batch)
+            else:
+                resized_batch = raw_batch
+            episode_frames[key] = np.ascontiguousarray(
+                resized_batch.numpy(), dtype=np.uint8
+            )
+
+        self._episode_frame_cache[episode_index] = episode_frames
+        while len(self._episode_frame_cache) > self.max_cached_episodes:
+            self._episode_frame_cache.popitem(last=False)
+            gc.collect()
+        return episode_frames
+
     def __getitem__(self, idx):
         sample = self.samples[idx]
         t, actions = sample["time_step"], sample["act_raw"]
@@ -611,14 +658,25 @@ class MultiCameraACTDataset(Dataset):
             if motion < self.config.min_motion_threshold:
                 sample_weight = float(self.config.idle_frame_weight)
         raw_resized = []
-        for key in self.camera_keys:
-            path, positions = sample["video_map"][key]
-            frame = extract_video_frame(path, positions[t])
-            raw_resized.append(
-                self.preprocessor.to_float_resized(
-                    torch.from_numpy(frame.transpose(2, 0, 1).copy())
-                )
+        if self.max_cached_episodes > 0:
+            ep_frames = self._get_or_load_episode_frames(
+                sample["episode_index"], sample["video_map"]
             )
+            for key in self.camera_keys:
+                raw_resized.append(
+                    self.preprocessor.to_float_resized(
+                        torch.from_numpy(ep_frames[key][t].copy())
+                    )
+                )
+        else:
+            for key in self.camera_keys:
+                path, positions = sample["video_map"][key]
+                frame = extract_video_frame(path, positions[t])
+                raw_resized.append(
+                    self.preprocessor.to_float_resized(
+                        torch.from_numpy(frame.transpose(2, 0, 1).copy())
+                    )
+                )
         stacked = torch.stack(raw_resized)
         if self.augmenter is not None:
             stacked = self.augmenter(stacked)
@@ -632,6 +690,55 @@ class MultiCameraACTDataset(Dataset):
             "action_mask": mask,
             "sample_weight": torch.tensor(sample_weight, dtype=torch.float32),
         }
+
+
+class EpisodeWindowSampler(torch.utils.data.Sampler[int]):
+    """Shuffles episodes and samples frames inside bounded episode windows.
+
+    Keeps the active episode working set <= ``window_size`` so an LRU episode
+    frame buffer achieves a single sequential decode pass per episode per epoch.
+    """
+
+    def __init__(
+        self,
+        dataset: MultiCameraACTDataset,
+        window_size: int = 6,
+        seed: int = 42,
+    ) -> None:
+        if (
+            not isinstance(window_size, int)
+            or isinstance(window_size, bool)
+            or window_size < 1
+        ):
+            raise ValueError("window_size must be a positive integer")
+        self.window_size = window_size
+        self.seed = int(seed)
+        self._epoch = 0
+        self._episode_to_indices: dict[int, list[int]] = {}
+        for sample_idx, sample in enumerate(dataset.samples):
+            self._episode_to_indices.setdefault(sample["episode_index"], []).append(
+                sample_idx
+            )
+        self._episode_keys = list(self._episode_to_indices.keys())
+        self._num_samples = len(dataset.samples)
+
+    def __len__(self) -> int:
+        return self._num_samples
+
+    def __iter__(self) -> Iterator[int]:
+        rng = random.Random(self.seed + self._epoch)
+        self._epoch += 1
+        ep_order = list(self._episode_keys)
+        rng.shuffle(ep_order)
+        ordered_indices: list[int] = []
+        for start in range(0, len(ep_order), self.window_size):
+            window_eps = ep_order[start : start + self.window_size]
+            window_indices: list[int] = []
+            for ep_idx in window_eps:
+                window_indices.extend(self._episode_to_indices[ep_idx])
+            rng.shuffle(window_indices)
+            ordered_indices.extend(window_indices)
+        return iter(ordered_indices)
 
 
 def compute_channel_normalization_stats(

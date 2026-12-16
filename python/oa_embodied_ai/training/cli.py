@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader
 
 from .config import ACTConfig, load_config
 from .dataset import (
+    EpisodeWindowSampler,
     MultiCameraACTDataset,
     compute_channel_normalization_stats,
     find_episode_parquet_files,
@@ -254,7 +255,17 @@ def _train_snapshot(
     }
 
     batch_size = 2 if smoke_test else config.batch_size
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
+    if len(train_eps) > train_dataset.max_cached_episodes > 0:
+        train_sampler = EpisodeWindowSampler(
+            train_dataset,
+            window_size=train_dataset.max_cached_episodes,
+            seed=config.seed,
+        )
+        train_loader = DataLoader(
+            train_dataset, batch_size=batch_size, sampler=train_sampler
+        )
+    else:
+        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
     # 4. Instantiate ACT Policy, differential-LR optimizer, LR scheduler & EMA

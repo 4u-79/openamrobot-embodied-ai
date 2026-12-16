@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Executed native media, model conditioning and CPU software-test regressions."""
 
+import itertools
 import json
 import subprocess
 from unittest.mock import patch
@@ -774,3 +775,113 @@ def test_other_calibration_gaps_still_block_with_override(
             policy_path=policy,
             allow_synthetic_override=True,
         )
+
+
+def test_dataset_episode_lru_cache_bit_identical_and_bounded(
+    synthetic_inputs, tiny_config
+):
+    from oa_embodied_ai.training.dataset import (
+        extract_video_frame,
+        release_capture_cache,
+    )
+
+    root, _, _ = synthetic_inputs
+    ep_files = find_episode_parquet_files(root)
+    assert len(ep_files) >= 2
+
+    with pytest.raises(ValueError, match="max_cached_episodes"):
+        MultiCameraACTDataset(root, ep_files, tiny_config, max_cached_episodes=-1)
+    with pytest.raises(ValueError, match="max_cached_episodes"):
+        MultiCameraACTDataset(root, ep_files, tiny_config, max_cached_episodes=True)
+
+    ds_cached = MultiCameraACTDataset(
+        root, ep_files, tiny_config, max_cached_episodes=1
+    )
+    try:
+        sample = ds_cached.samples[0]
+        item = ds_cached[0]
+        assert len(ds_cached._episode_frame_cache) == 1
+        ep_buf = ds_cached._episode_frame_cache[sample["episode_index"]]
+        t = sample["time_step"]
+
+        # Bit-identical uint8 resized comparison and float tensor comparison
+        for cam_i, key in enumerate(ds_cached.camera_keys):
+            vpath, positions = sample["video_map"][key]
+            raw_chw = torch.from_numpy(
+                extract_video_frame(vpath, positions[t]).transpose(2, 0, 1).copy()
+            )
+            direct_uint8 = ds_cached.preprocessor.resize_transform(raw_chw).numpy()
+            assert (ep_buf[key][t] == direct_uint8).all()
+            expected_norm = ds_cached.preprocessor.apply_imagenet_norm(
+                torch.from_numpy(direct_uint8.copy()).float() / 255.0
+            )
+            assert float((item["images"][cam_i] - expected_norm).abs().max()) == 0.0
+
+        # Accessing a second episode evicts the oldest so cache stays bounded at 1
+        second_idx = next(
+            i
+            for i, s in enumerate(ds_cached.samples)
+            if s["episode_index"] != sample["episode_index"]
+        )
+        _ = ds_cached[second_idx]
+        assert len(ds_cached._episode_frame_cache) == 1
+        assert (
+            ds_cached.samples[second_idx]["episode_index"]
+            in ds_cached._episode_frame_cache
+        )
+    finally:
+        release_capture_cache()
+
+
+def test_episode_window_sampler_covers_all_samples_and_bounds_windows(
+    synthetic_inputs, tiny_config
+):
+    from oa_embodied_ai.training.dataset import (
+        EpisodeWindowSampler,
+        release_capture_cache,
+    )
+
+    root, _, _ = synthetic_inputs
+    ep_files = find_episode_parquet_files(root)
+    ds = MultiCameraACTDataset(root, ep_files, tiny_config, max_cached_episodes=1)
+    try:
+        sampler = EpisodeWindowSampler(ds, window_size=1, seed=42)
+        assert len(sampler) == len(ds)
+        order1 = list(sampler)
+        order2 = list(sampler)
+        assert sorted(order1) == list(range(len(ds)))
+        assert sorted(order2) == list(range(len(ds)))
+        assert order1 != order2
+
+        # With window_size=1, all samples of an episode must be contiguous
+        ep_seq = [ds.samples[i]["episode_index"] for i in order1]
+        transitions = sum(1 for a, b in itertools.pairwise(ep_seq) if a != b)
+        assert transitions == len({s["episode_index"] for s in ds.samples}) - 1
+    finally:
+        release_capture_cache()
+
+
+def test_dataset_probe_video_timeout_is_300s(
+    synthetic_inputs, tiny_config, monkeypatch
+):
+    from oa_embodied_ai.training import dataset as oa_dataset
+
+    root, _, _ = synthetic_inputs
+    ep_files = find_episode_parquet_files(root)[:1]
+    saved_cache = dict(oa_dataset._PROBE_CACHE)
+    oa_dataset._PROBE_CACHE.clear()
+    timeouts: list[object] = []
+    orig_run = oa_dataset.subprocess.run
+
+    def tracked_run(cmd, *args, **kwargs):
+        timeouts.append(kwargs.get("timeout"))
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(oa_dataset.subprocess, "run", tracked_run)
+    try:
+        MultiCameraACTDataset(root, ep_files, tiny_config)
+        assert timeouts and all(t == 300 for t in timeouts)
+    finally:
+        oa_dataset._PROBE_CACHE.clear()
+        oa_dataset._PROBE_CACHE.update(saved_cache)
+        oa_dataset.release_capture_cache()
