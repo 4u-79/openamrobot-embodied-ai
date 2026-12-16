@@ -107,6 +107,15 @@ def test_batched_vs_single_shot_synthetic_equivalence(tmp_path, monkeypatch):
     ] == [[0, 1], [2, 3], [4]]
     assert len(batched.report_sha256) == 64
 
+    batched_repeat = verify_training_gate(
+        root,
+        allow_synthetic_override=True,
+        input_manifest_path=manifest_path,
+        policy_path=policy_path,
+        qa_batch_size=2,
+    )
+    assert batched_repeat.report_sha256 == batched.report_sha256
+
 
 @pytest.mark.parametrize("fault", ["calibration_without_criteria", "sidecar_abort"])
 def test_tampered_last_batch_fails_closed_equivalently(tmp_path, monkeypatch, fault):
@@ -446,3 +455,21 @@ def test_cli_qa_batch_size_parsing_forwarding_and_rejection(tmp_path, monkeypatc
         )
 
     assert gate_calls == [("train", 10), ("eval", 10)]
+
+
+def test_c10_video_subprocess_timeout_is_300s(tmp_path, monkeypatch):
+    root, policy_path = _build_packed_v3_dataset(tmp_path / "ds", num_episodes=2)
+    timeouts: list[tuple[str, object]] = []
+    orig_run = c10_episode.subprocess.run
+
+    def tracked_run(cmd, *args, **kwargs):
+        exe = Path(cmd[0]).name if cmd else ""
+        timeouts.append((exe, kwargs.get("timeout")))
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(c10_episode.subprocess, "run", tracked_run)
+    report = c10_episode.check_dataset(root, policy_path, episode_indices=[0])
+    assert report["status"] == "NOT_VERIFIED"
+    assert timeouts
+    assert all(t == 300 for _, t in timeouts)
+    assert {"ffprobe", "ffmpeg"} <= {exe for exe, _ in timeouts}

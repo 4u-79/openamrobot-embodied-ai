@@ -17,7 +17,7 @@ from pathlib import Path
 import yaml
 from jsonschema import Draft202012Validator
 
-from .cache import _RunCache
+from .cache import VIDEO_SUBPROCESS_TIMEOUT_SEC, _RunCache
 from .contract import load_c9_schema
 from .semantics import check_episode
 from .strict_io import load_data, unique_pairs
@@ -220,7 +220,7 @@ def _inspect_video_stream(root, stream, name, info, episode, policy, cache):
                 ],
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=VIDEO_SUBPROCESS_TIMEOUT_SEC,
                 check=False,
             )
             if proc.returncode or proc.stderr.strip():
@@ -286,7 +286,7 @@ def _inspect_video_stream(root, stream, name, info, episode, policy, cache):
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=60,
+                    timeout=VIDEO_SUBPROCESS_TIMEOUT_SEC,
                     check=False,
                 )
                 if decoded.returncode or decoded.stderr.strip():
