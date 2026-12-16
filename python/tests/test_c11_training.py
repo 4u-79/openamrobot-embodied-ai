@@ -708,3 +708,69 @@ def test_control_hz_chunk_duration_validation_and_ema_best_checkpoint(
     assert summary["ema_checkpoint_sha256"] == file_sha256(
         summary["ema_checkpoint_path"]
     )
+
+
+NOT_MEASURED = {
+    "status": "not_measured",
+    "reason": "camera values from the simulation model; nothing to measure",
+}
+
+
+def _set_residuals(root, residual):
+    for path in (root / "meta/openamrobot/episodes").glob("*.json"):
+        data = json.loads(path.read_text())
+        for stream in data["openamrobot"]["streams"].values():
+            if "calibration" in stream:
+                stream["calibration"]["residual"] = residual
+        path.write_text(json.dumps(data))
+
+
+def _calibration_findings(report):
+    return [f for f in report["findings"] if f["check_id"] == "C10_CALIBRATION"]
+
+
+def test_synthetic_override_excuses_unmeasured_simulated_calibration(
+    synthetic_inputs, rebind
+):
+    root, policy, manifest = synthetic_inputs
+    _set_residuals(root, NOT_MEASURED)
+    rebind(synthetic_inputs)
+    with pytest.raises(TrainingBlockedError):
+        verify_training_gate(root, input_manifest_path=manifest, policy_path=policy)
+    status = verify_training_gate(
+        root,
+        input_manifest_path=manifest,
+        policy_path=policy,
+        allow_synthetic_override=True,
+    )
+    assert status.is_synthetic_override and not status.training_ready
+    excused = [
+        f for f in _calibration_findings(status.qa_report) if f["status"] != "PASS"
+    ]
+    assert excused and all(
+        f["status"] == "NOT_VERIFIED" and f["observed"]["status"] == "not_measured"
+        for f in excused
+    )
+    assert status.qa_report["status"] == "NOT_VERIFIED"
+
+
+@pytest.mark.parametrize("fault", ["measured_without_criteria", "missing_artifact"])
+def test_other_calibration_gaps_still_block_with_override(
+    synthetic_inputs, rebind, fault
+):
+    root, policy, manifest = synthetic_inputs
+    data = json.loads(policy.read_text())
+    if fault == "measured_without_criteria":
+        data["calibration"] = {}
+    else:
+        _set_residuals(root, NOT_MEASURED)
+        data["artifacts"] = [a for a in data["artifacts"] if a["kind"] != "calibration"]
+    policy.write_text(json.dumps(data))
+    rebind(synthetic_inputs)
+    with pytest.raises(TrainingBlockedError):
+        verify_training_gate(
+            root,
+            input_manifest_path=manifest,
+            policy_path=policy,
+            allow_synthetic_override=True,
+        )

@@ -48,6 +48,7 @@ def protocol(tmp_path):
             "contract.py",
             "handoff.py",
             "video.py",
+            "cache.py",
         )
     }
     report["episodes"][0]["sidecar"] = {
