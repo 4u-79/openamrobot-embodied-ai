@@ -466,3 +466,57 @@ def test_cli_qa_batch_size_parsing_forwarding_and_rejection(tmp_path, monkeypatc
         )
 
     assert gate_calls == [("train", 10), ("eval", 10)]
+
+
+def test_episode_indices_skips_schema_validation_for_unselected_and_fails_on_malformed(
+    tmp_path, monkeypatch
+):
+    root, policy_path = _build_packed_v3_dataset(tmp_path / "ds", num_episodes=4)
+    orig_validator = c10_episode.Draft202012Validator
+    validated_calls = 0
+
+    class CountingValidator:
+        def __init__(self, schema):
+            self._inner = orig_validator(schema)
+
+        def iter_errors(self, instance):
+            nonlocal validated_calls
+            validated_calls += 1
+            return self._inner.iter_errors(instance)
+
+    monkeypatch.setattr(c10_episode, "Draft202012Validator", CountingValidator)
+    report = c10_episode.check_dataset(root, policy_path, episode_indices=[0])
+    assert report["status"] == "NOT_VERIFIED"
+    assert [ep["episode_index"] for ep in report["episodes"]] == [0]
+    assert validated_calls == 1
+
+    # Malformed sidecar with non-int episode_index must still fall through and fail closed
+    ep1_path = root / "meta/openamrobot/episodes/episode-000001.json"
+    ep1 = json.loads(ep1_path.read_text(encoding="utf-8"))
+    ep1["native_lerobot"]["episode_index"] = "not-an-int"
+    ep1_path.write_text(json.dumps(ep1), encoding="utf-8")
+
+    bad_report = c10_episode.check_dataset(root, policy_path, episode_indices=[0])
+    assert bad_report["status"] == "REJECT"
+    assert any(
+        f["check_id"] == "C10_SCHEMA" and f["status"] == "REJECT"
+        for f in bad_report["findings"]
+    )
+
+
+def test_c10_video_subprocess_timeout_is_300s(tmp_path, monkeypatch):
+    root, policy_path = _build_packed_v3_dataset(tmp_path / "ds", num_episodes=2)
+    timeouts: list[tuple[str, object]] = []
+    orig_run = c10_episode.subprocess.run
+
+    def tracked_run(cmd, *args, **kwargs):
+        exe = Path(cmd[0]).name if cmd else ""
+        timeouts.append((exe, kwargs.get("timeout")))
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(c10_episode.subprocess, "run", tracked_run)
+    report = c10_episode.check_dataset(root, policy_path, episode_indices=[0])
+    assert report["status"] == "NOT_VERIFIED"
+    assert timeouts
+    assert all(t == 300 for _, t in timeouts)
+    assert {"ffprobe", "ffmpeg"} <= {exe for exe, _ in timeouts}
