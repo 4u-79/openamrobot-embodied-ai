@@ -17,7 +17,7 @@ from pathlib import Path
 import yaml
 from jsonschema import Draft202012Validator
 
-from .cache import _RunCache
+from .cache import VIDEO_SUBPROCESS_TIMEOUT_SEC, _RunCache
 from .contract import load_c9_schema
 from .semantics import check_episode
 from .strict_io import load_data, unique_pairs
@@ -220,7 +220,7 @@ def _inspect_video_stream(root, stream, name, info, episode, policy, cache):
                 ],
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=VIDEO_SUBPROCESS_TIMEOUT_SEC,
                 check=False,
             )
             if proc.returncode or proc.stderr.strip():
@@ -286,7 +286,7 @@ def _inspect_video_stream(root, stream, name, info, episode, policy, cache):
                     ],
                     capture_output=True,
                     text=True,
-                    timeout=300,
+                    timeout=VIDEO_SUBPROCESS_TIMEOUT_SEC,
                     check=False,
                 )
                 if decoded.returncode or decoded.stderr.strip():
@@ -512,17 +512,6 @@ def _check_sidecar_item(
 
     try:
         sidecar = load_data(inside(root, path))
-        if episode_indices is not None:
-            native_lerobot = (
-                sidecar.get("native_lerobot") if isinstance(sidecar, dict) else None
-            )
-            raw_index = (
-                native_lerobot.get("episode_index")
-                if isinstance(native_lerobot, dict)
-                else None
-            )
-            if type(raw_index) is int and raw_index not in episode_indices:
-                return ("skipped", [], None)
         validator = Draft202012Validator(schema)
         errors = sorted(validator.iter_errors(sidecar), key=lambda e: str(e.path))
         if errors:

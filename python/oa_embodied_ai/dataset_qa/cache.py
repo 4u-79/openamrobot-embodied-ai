@@ -8,6 +8,10 @@ import threading
 from pathlib import Path
 from typing import Any
 
+# ~67s measured for ffprobe -show_frames on 199 MB AG04 v3.0 MP4 shard on Windows;
+# 300s provides ~4.5x headroom without changing any QA validation semantics.
+VIDEO_SUBPROCESS_TIMEOUT_SEC = 300
+
 
 class _RunCache:
     """Per-run single-flight memoization bound to caller-supplied I/O loaders."""
@@ -108,7 +112,7 @@ class _RunCache:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=VIDEO_SUBPROCESS_TIMEOUT_SEC,
                 check=False,
             )
             if proc.returncode or proc.stderr.strip():
@@ -146,7 +150,7 @@ class _RunCache:
                 ],
                 capture_output=True,
                 text=True,
-                timeout=300,
+                timeout=VIDEO_SUBPROCESS_TIMEOUT_SEC,
                 check=False,
             )
             if decoded.returncode or decoded.stderr.strip():
