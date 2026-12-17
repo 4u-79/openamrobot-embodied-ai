@@ -14,9 +14,9 @@ Applies ImageNet normalization and temporal chunking (K=100).
 from __future__ import annotations
 
 import gc
+import itertools
 import json
 import logging
-import math
 import random
 import subprocess
 import threading
@@ -24,6 +24,7 @@ from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -32,9 +33,9 @@ import torch
 import torchvision.transforms as T
 from torch.utils.data import Dataset
 
-from ..dataset_qa.episode import inside, native_metadata, read_rows
-from ..dataset_qa.strict_io import load_data
-from ..dataset_qa.video import PROBE_ENTRIES, segment_positions
+from ..dataset_qa.episode import inside, native_metadata
+from ..dataset_qa.strict_io import load_data, unique_pairs
+from ..dataset_qa.video import PROBE_ENTRIES
 from .config import ACCEPTED_C9_16DOF_UNITS
 
 LOG = logging.getLogger("oa-c11-dataset")
@@ -222,8 +223,8 @@ def partition_episodes(episode_paths, eval_split=0.2, seed=42):
 
 
 _CAPTURE_CACHE_LOCK = threading.Lock()
-_CAPTURE_CACHE: dict[tuple[int, int, str], Any] = {}
-_MAX_CACHED_CAPTURES = 32
+_CAPTURE_CACHE: OrderedDict[tuple[int, int, str], Any] = OrderedDict()
+_MAX_CACHED_CAPTURES = 12
 
 
 def release_capture_cache(prefix: str | None = None) -> None:
@@ -270,6 +271,8 @@ def extract_video_frame(video_path, frame_idx):
     key = (os.getpid(), threading.get_ident(), str(video_path))
     with _CAPTURE_CACHE_LOCK:
         cap = _CAPTURE_CACHE.get(key)
+        if cap is not None:
+            _CAPTURE_CACHE.move_to_end(key)
     if cap is None or not cap.isOpened():
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
@@ -278,7 +281,7 @@ def extract_video_frame(video_path, frame_idx):
         evicted_cap = None
         with _CAPTURE_CACHE_LOCK:
             if len(_CAPTURE_CACHE) >= _MAX_CACHED_CAPTURES:
-                _, evicted_cap = _CAPTURE_CACHE.popitem()
+                _, evicted_cap = _CAPTURE_CACHE.popitem(last=False)
             _CAPTURE_CACHE[key] = cap
         if evicted_cap is not None:
             evicted_cap.release()
@@ -298,18 +301,31 @@ def extract_video_frame(video_path, frame_idx):
     return cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
 
-_PROBE_CACHE: dict[tuple[str, int, int], dict] = {}
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
 
 
-def _probe_video(path: Path) -> dict:
-    try:
-        stat = path.stat()
-        cache_key = (str(path), stat.st_mtime_ns, stat.st_size)
-        cached = _PROBE_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
-    except OSError:
-        pass
+def _extract_strict_monotonic_pts(
+    entries: Any, *, field_name: str
+) -> np.ndarray | None:
+    if not isinstance(entries, list) or not entries:
+        return None
+    pts: list[int] = []
+    prev: int | None = None
+    for item in entries:
+        if not isinstance(item, dict):
+            return None
+        val = item.get(field_name)
+        if type(val) is not int:
+            return None
+        if prev is not None and val <= prev:
+            return None
+        pts.append(val)
+        prev = val
+    return np.asarray(pts, dtype=np.int64)
+
+
+def _run_ffprobe_json(path: Path, show_flag: str, entries: str) -> dict[str, Any]:
     process = subprocess.run(
         [
             "ffprobe",
@@ -317,9 +333,9 @@ def _probe_video(path: Path) -> dict:
             "error",
             "-select_streams",
             "v:0",
-            "-show_frames",
+            show_flag,
             "-show_entries",
-            PROBE_ENTRIES,
+            entries,
             "-of",
             "json",
             str(path),
@@ -331,16 +347,98 @@ def _probe_video(path: Path) -> dict:
     )
     if process.stderr.strip():
         raise ValueError(process.stderr)
-    probe = json.loads(process.stdout)
+    return json.loads(process.stdout)
+
+
+def _probe_video(path: Path) -> dict[str, Any]:
+    resolved_str = str(path.resolve())
     try:
         stat = path.stat()
-        _PROBE_CACHE[(str(path), stat.st_mtime_ns, stat.st_size)] = probe
+        cache_key = (resolved_str, stat.st_mtime_ns, stat.st_size)
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     except OSError:
-        pass
-    return probe
+        cache_key = None
+
+    pkt_probe = _run_ffprobe_json(path, "-show_packets", "packet=pts:stream=time_base")
+    streams = pkt_probe.get("streams")
+    if not isinstance(streams, list) or len(streams) != 1:
+        raise ValueError("Video probe requires exactly one selected stream")
+    time_base_str = streams[0].get("time_base")
+    if not isinstance(time_base_str, str) or Fraction(time_base_str) <= 0:
+        raise ValueError("Video probe requires positive rational time_base")
+
+    pts_arr = _extract_strict_monotonic_pts(pkt_probe.get("packets"), field_name="pts")
+    if pts_arr is None:
+        LOG.debug(
+            "Packet PTS unavailable or non-monotonic in %s; falling back to -show_frames",
+            path,
+        )
+        frm_probe = _run_ffprobe_json(path, "-show_frames", PROBE_ENTRIES)
+        frm_streams = frm_probe.get("streams")
+        if not isinstance(frm_streams, list) or len(frm_streams) != 1:
+            raise ValueError("Video probe requires exactly one selected stream")
+        time_base_str = frm_streams[0].get("time_base")
+        if not isinstance(time_base_str, str) or Fraction(time_base_str) <= 0:
+            raise ValueError("Video probe requires positive rational time_base")
+        pts_arr = _extract_strict_monotonic_pts(
+            frm_probe.get("frames"), field_name="best_effort_timestamp"
+        )
+        if pts_arr is None:
+            raise ValueError(
+                "Video has no decoded frames or nonmonotonic presentation timestamps"
+            )
+
+    compact: dict[str, Any] = {
+        "time_base": time_base_str,
+        "pts": pts_arr,
+        "frame_count": len(pts_arr),
+    }
+    if cache_key is not None:
+        with _PROBE_CACHE_LOCK:
+            _PROBE_CACHE[cache_key] = compact
+    return compact
 
 
-def _video_binding(root, info, episode, key):
+def _compact_segment_positions(
+    probe: dict[str, Any], start: Any = None, end: Any = None
+) -> list[int]:
+    if "frames" in probe and "pts" not in probe:
+        # Backward compatibility if a test populates raw ffprobe dicts into _PROBE_CACHE.
+        from ..dataset_qa.video import segment_positions
+
+        return segment_positions(probe, start, end)
+
+    frame_count = int(probe["frame_count"])
+    if frame_count <= 0:
+        raise ValueError("Video has no decoded frames")
+    if start is None and end is None:
+        return list(range(frame_count))
+    if start is None or end is None or isinstance(start, bool) or isinstance(end, bool):
+        raise ValueError("Video segment requires finite start and end timestamps")
+    try:
+        time_base = Fraction(probe["time_base"])
+        lo, hi = Fraction(str(start)), Fraction(str(end))
+        if time_base <= 0 or lo < 0 or hi <= lo:
+            raise ValueError("Invalid video time base or segment interval")
+        lo_tick, hi_tick = round(lo / time_base), round(hi / time_base)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+        raise ValueError(
+            "Video segment requires integer PTS and rational time_base"
+        ) from exc
+    if hi_tick <= lo_tick:
+        raise ValueError("Video segment has no representable interval or invalid PTS")
+    pts_arr: np.ndarray = probe["pts"]
+    lo_idx = int(np.searchsorted(pts_arr, lo_tick, side="left"))
+    hi_idx = int(np.searchsorted(pts_arr, hi_tick, side="left"))
+    return list(range(lo_idx, hi_idx))
+
+
+def _video_binding(
+    root, info, episode, key, index_cache: DatasetIndexCache | None = None
+):
     template = info["video_path"]
     index = episode["episode_index"]
     shared = "{file_index" in template
@@ -360,19 +458,350 @@ def _video_binding(root, info, episode, key):
             file_index=episode.get(prefix + "file_index"),
         ),
     )
-    probe = _probe_video(path)
+    probe = (
+        index_cache.get_video_probe(path)
+        if index_cache is not None
+        else _probe_video(path)
+    )
     # Same half-open native video segment convention as C10. The kth native
     # episode frame maps to the kth decoded frame within that segment.
-    positions = segment_positions(probe)
     if shared:
         start, end = (
             episode[prefix + "from_timestamp"],
             episode[prefix + "to_timestamp"],
         )
-        positions = segment_positions(probe, start, end)
+        positions = _compact_segment_positions(probe, start, end)
+    else:
+        positions = _compact_segment_positions(probe)
     if len(positions) != episode["length"]:
         raise ValueError(f"Camera/native frame count mismatch: {key}")
     return path, positions
+
+
+def _read_minimal_sidecar(path: Path) -> tuple[int, dict[str, Any]]:
+    """Parse C9 native_lerobot header fast from JSON prefix, falling back to full load_data."""
+    if path.suffix == ".json":
+        try:
+            with path.open("r", encoding="utf-8") as handle:
+                prefix = handle.read(65536)
+            marker = '"native_lerobot"'
+            pos = prefix.find(marker)
+            if pos != -1:
+                colon = prefix.find(":", pos + len(marker))
+                if colon != -1:
+                    brace = prefix.find("{", colon + 1)
+                    if brace != -1:
+
+                        def reject_constant(value):
+                            raise ValueError(f"Non-finite JSON number: {value}")
+
+                        decoder = json.JSONDecoder(
+                            object_pairs_hook=unique_pairs,
+                            parse_constant=reject_constant,
+                        )
+                        native, _ = decoder.raw_decode(prefix, brace)
+                        ep_idx = native["episode_index"]
+                        features = native["features"]
+                        return ep_idx, {
+                            "native_lerobot": {
+                                "episode_index": ep_idx,
+                                "features": {
+                                    "observation.state": features["observation.state"],
+                                    "action": features["action"],
+                                },
+                            }
+                        }
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    loaded = load_data(path)
+    native = loaded["native_lerobot"]
+    ep_idx = native["episode_index"]
+    features = native["features"]
+    return ep_idx, {
+        "native_lerobot": {
+            "episode_index": ep_idx,
+            "features": {
+                "observation.state": features["observation.state"],
+                "action": features["action"],
+            },
+        }
+    }
+
+
+def _read_parquet_shard_columnar(
+    path: Path,
+    *,
+    state_dim: int,
+    action_dim: int,
+    known_episode_indices: set[int],
+) -> dict[int, dict[str, Any]]:
+    """Read and validate one Parquet shard once via columnar PyArrow arrays."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    if not path.is_file():
+        raise ValueError(f"Missing native Parquet artifact: {path}")
+
+    table = pq.read_table(path)
+    required = (
+        "episode_index",
+        "frame_index",
+        "task_index",
+        "observation.state",
+        "action",
+    )
+    if any(col_name not in table.column_names for col_name in required):
+        raise ValueError(f"Native Parquet artifact missing required columns: {path}")
+
+    int_cols: dict[str, np.ndarray] = {}
+    for col_name in ("episode_index", "frame_index", "task_index"):
+        col = table[col_name].combine_chunks()
+        if col.null_count > 0 or not pa.types.is_integer(col.type):
+            raise ValueError(f"Native column {col_name} must be non-null integer type")
+        arr = col.to_numpy(zero_copy_only=False)
+        if len(arr) > 0 and int(arr.min()) < 0:
+            raise ValueError(
+                "native row episode_index, frame_index and task_index must be nonnegative integers"
+            )
+        int_cols[col_name] = arr
+
+    ep_col = int_cols["episode_index"]
+    fr_col = int_cols["frame_index"]
+    raw_episode_indices = set(np.unique(ep_col).tolist())
+    orphans = sorted(
+        idx for idx in raw_episode_indices if idx not in known_episode_indices
+    )
+    if orphans:
+        raise ValueError(f"Orphan episode indices in Parquet shard {path}: {orphans}")
+
+    vec_arrays: dict[str, np.ndarray] = {}
+    for col_name, expected_dim in (
+        ("observation.state", state_dim),
+        ("action", action_dim),
+    ):
+        col = table[col_name].combine_chunks()
+        dtype = col.type
+        is_valid_type = (
+            pa.types.is_list(dtype) or pa.types.is_fixed_size_list(dtype)
+        ) and pa.types.is_float32(dtype.value_type)
+        if not is_valid_type:
+            raise ValueError(
+                f"Native column {col_name} must have list<float32> dtype, got {dtype}"
+            )
+        if col.null_count > 0 or col.values.null_count > 0:
+            raise ValueError(f"Native column {col_name} contains null values")
+        if len(col) == 0:
+            vec_arrays[col_name] = np.empty((0, expected_dim), dtype=np.float32)
+            continue
+        if pa.types.is_fixed_size_list(dtype):
+            if dtype.list_size != expected_dim:
+                raise ValueError(
+                    f"Native column {col_name} width {dtype.list_size} != {expected_dim}"
+                )
+            vals = np.asarray(
+                col.values.to_numpy(zero_copy_only=False), dtype=np.float32
+            )
+            vec_arrays[col_name] = vals.reshape(len(col), expected_dim)
+        else:
+            offsets = col.offsets.to_numpy(zero_copy_only=False)
+            lengths = np.diff(offsets)
+            if not np.all(lengths == expected_dim):
+                raise ValueError(
+                    f"Native column {col_name} vector length differs from {expected_dim}"
+                )
+            vals = np.asarray(
+                col.values.to_numpy(zero_copy_only=False)[offsets[0] : offsets[-1]],
+                dtype=np.float32,
+            )
+            vec_arrays[col_name] = vals.reshape(len(col), expected_dim)
+
+    index_col: np.ndarray | None = None
+    if "index" in table.column_names:
+        col = table["index"].combine_chunks()
+        if col.null_count > 0 or not pa.types.is_integer(col.type):
+            raise ValueError("Native column 'index' must be non-null integer type")
+        index_col = col.to_numpy(zero_copy_only=False)
+
+    ts_col: np.ndarray | None = None
+    if "timestamp" in table.column_names:
+        col = table["timestamp"].combine_chunks()
+        if col.null_count > 0 or not (
+            pa.types.is_floating(col.type) or pa.types.is_integer(col.type)
+        ):
+            raise ValueError("Invalid non-finite per-episode timestamp column")
+        ts_col = np.asarray(col.to_numpy(zero_copy_only=False), dtype=np.float64)
+
+    grouped: dict[int, dict[str, Any]] = {}
+    if len(ep_col) == 0:
+        return grouped
+
+    states_all = vec_arrays["observation.state"]
+    actions_all = vec_arrays["action"]
+    is_contiguous = bool(np.all(ep_col[1:] >= ep_col[:-1]))
+    if is_contiguous:
+        boundaries = (
+            [0]
+            + (np.flatnonzero(ep_col[1:] != ep_col[:-1]) + 1).tolist()
+            + [len(ep_col)]
+        )
+        for lo, hi in itertools.pairwise(boundaries):
+            ep_idx = int(ep_col[lo])
+            if ep_idx in grouped:
+                is_contiguous = False
+                grouped.clear()
+                break
+            grouped[ep_idx] = {
+                "frame_index": np.array(fr_col[lo:hi], copy=True),
+                "states": np.array(states_all[lo:hi], dtype=np.float32, copy=True),
+                "actions": np.array(actions_all[lo:hi], dtype=np.float32, copy=True),
+                "index": np.array(index_col[lo:hi], copy=True)
+                if index_col is not None
+                else None,
+                "timestamp": np.array(ts_col[lo:hi], copy=True)
+                if ts_col is not None
+                else None,
+            }
+
+    if not is_contiguous:
+        order = np.argsort(ep_col, kind="stable")
+        ep_sorted = ep_col[order]
+        boundaries = (
+            [0]
+            + (np.flatnonzero(ep_sorted[1:] != ep_sorted[:-1]) + 1).tolist()
+            + [len(ep_sorted)]
+        )
+        for lo, hi in itertools.pairwise(boundaries):
+            ep_idx = int(ep_sorted[lo])
+            sel = order[lo:hi]
+            grouped[ep_idx] = {
+                "frame_index": np.array(fr_col[sel], copy=True),
+                "states": np.array(states_all[sel], dtype=np.float32, copy=True),
+                "actions": np.array(actions_all[sel], dtype=np.float32, copy=True),
+                "index": np.array(index_col[sel], copy=True)
+                if index_col is not None
+                else None,
+                "timestamp": np.array(ts_col[sel], copy=True)
+                if ts_col is not None
+                else None,
+            }
+    return grouped
+
+
+class DatasetIndexCache:
+    """Per-run shared metadata, sidecar, Parquet shard, and video-probe cache."""
+
+    def __init__(self) -> None:
+        self._metadata: dict[Path, tuple[dict, Any, dict[int, dict[str, Any]]]] = {}
+        self._sidecars: dict[Path, dict[int, dict[str, Any]]] = {}
+        self._parquet_shards: dict[
+            tuple[Path, int, int], dict[int, dict[str, Any]]
+        ] = {}
+        self._video_probe_lock = threading.Lock()
+        self._video_probes: dict[Path, dict[str, Any]] = {}
+
+    def get_native_metadata(
+        self, root: Path
+    ) -> tuple[dict, Any, dict[int, dict[str, Any]]]:
+        resolved = root.resolve()
+        cached = self._metadata.get(resolved)
+        if cached is None:
+            cached = native_metadata(resolved)
+            self._metadata[resolved] = cached
+        return cached
+
+    def get_sidecars(self, root: Path) -> dict[int, dict[str, Any]]:
+        resolved = root.resolve()
+        cached = self._sidecars.get(resolved)
+        if cached is not None:
+            return cached
+        sidecar_paths = sorted(
+            p
+            for p in (resolved / "meta/openamrobot/episodes").glob("episode-*")
+            if p.suffix in (".json", ".yaml", ".yml")
+        )
+        sidecars_by_index: dict[int, dict[str, Any]] = {}
+        if len(sidecar_paths) > 16:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                parsed = list(pool.map(_read_minimal_sidecar, sidecar_paths))
+        else:
+            parsed = [_read_minimal_sidecar(p) for p in sidecar_paths]
+        for ep_idx, minimal in parsed:
+            if ep_idx in sidecars_by_index:
+                raise ValueError("Expected one C9 sidecar per selected episode")
+            sidecars_by_index[ep_idx] = minimal
+        self._sidecars[resolved] = sidecars_by_index
+        return sidecars_by_index
+
+    def get_parquet_episode(
+        self,
+        root: Path,
+        info: dict[str, Any],
+        episode: dict[str, Any],
+        *,
+        state_dim: int,
+        action_dim: int,
+        known_episode_indices: set[int],
+    ) -> dict[str, Any]:
+        template = info.get(
+            "data_path", "data/chunk-{chunk_index:03d}/file-{file_index:03d}.parquet"
+        )
+        args = {
+            "episode_index": episode["episode_index"],
+            "episode_chunk": episode["episode_index"] // info.get("chunks_size", 1000),
+            "chunk_index": episode.get("data/chunk_index", 0),
+            "file_index": episode.get("data/file_index", 0),
+        }
+        shard_path = inside(root, template.format(**args)).resolve()
+        key = (shard_path, state_dim, action_dim)
+        shard = self._parquet_shards.get(key)
+        if shard is None:
+            shard = _read_parquet_shard_columnar(
+                shard_path,
+                state_dim=state_dim,
+                action_dim=action_dim,
+                known_episode_indices=known_episode_indices,
+            )
+            self._parquet_shards[key] = shard
+        ep_data = shard.get(episode["episode_index"])
+        if ep_data is None:
+            raise ValueError(
+                f"Native row count or episode_index mismatch for episode {episode['episode_index']}"
+            )
+        return ep_data
+
+    def get_video_probe(self, path: Path) -> dict[str, Any]:
+        resolved = path.resolve()
+        with self._video_probe_lock:
+            cached = self._video_probes.get(resolved)
+        if cached is not None:
+            return cached
+        probe = _probe_video(resolved)
+        with self._video_probe_lock:
+            self._video_probes[resolved] = probe
+        return probe
+
+    def preprobe_videos(self, paths: Sequence[Path]) -> None:
+        unique_paths = sorted(
+            {p.resolve() for p in paths if p.is_file()},
+            key=str,
+        )
+        with self._video_probe_lock:
+            missing = [p for p in unique_paths if p not in self._video_probes]
+        if len(missing) <= 1:
+            for p in missing:
+                self.get_video_probe(p)
+            return
+        with ThreadPoolExecutor(max_workers=min(8, len(missing))) as pool:
+            list(pool.map(self.get_video_probe, missing))
+
+    def clear(self) -> None:
+        """Release all cached shards, sidecars, and probes."""
+        self._metadata.clear()
+        self._sidecars.clear()
+        self._parquet_shards.clear()
+        with self._video_probe_lock:
+            self._video_probes.clear()
 
 
 def build_state_history_sequence(
@@ -410,7 +839,8 @@ class MultiCameraACTDataset(Dataset):
         normalize_images: bool | None = None,
         is_train: bool = False,
         aug_seed: int | None = None,
-        max_cached_episodes: int = 8,
+        max_cached_episodes: int = 6,
+        index_cache: DatasetIndexCache | None = None,
     ):
         config.validate()
         import cv2  # noqa: F401 - require the actual training decoder before model startup
@@ -462,12 +892,13 @@ class MultiCameraACTDataset(Dataset):
         self.action_unit: str = ""
         self.dataset_codebase_version: str | None = None
         self.metadata: dict[str, Any] = {}
-        self._load_dataset_index()
+        self._load_dataset_index(index_cache)
         if not self.samples:
             raise ValueError("No samples in selected native episodes")
 
-    def _load_dataset_index(self):
-        info, _, all_episodes = native_metadata(self.dataset_path)
+    def _load_dataset_index(self, shared_cache: DatasetIndexCache | None = None):
+        local_cache = shared_cache if shared_cache is not None else DatasetIndexCache()
+        info, _, all_episodes = local_cache.get_native_metadata(self.dataset_path)
         codebase_version = _validate_codebase_version(info, all_episodes)
         self.dataset_codebase_version = codebase_version
         for key, dim in (
@@ -487,17 +918,32 @@ class MultiCameraACTDataset(Dataset):
         for key in self.camera_keys:
             if info["features"].get(key, {}).get("dtype") != "video":
                 raise ValueError(f"Missing canonical video feature: {key}")
-        sidecars_by_index: dict[int, dict] = {}
-        for path in sorted(
-            (self.dataset_path / "meta/openamrobot/episodes").glob("episode-*")
-        ):
-            if path.suffix not in (".json", ".yaml", ".yml"):
-                continue
-            loaded = load_data(path)
-            ep_idx = loaded["native_lerobot"]["episode_index"]
-            if ep_idx in sidecars_by_index:
-                raise ValueError("Expected one C9 sidecar per selected episode")
-            sidecars_by_index[ep_idx] = loaded
+        sidecars_by_index = local_cache.get_sidecars(self.dataset_path)
+
+        # Pre-probe unique video shards in parallel before iterating episodes.
+        video_template = info.get("video_path", "")
+        candidate_video_paths: list[Path] = []
+        if video_template:
+            chunks_size = info.get("chunks_size", 1000)
+            for episode_ref in self.episode_paths:
+                episode = all_episodes[episode_ref.episode_index]
+                idx = episode["episode_index"]
+                for key in self.camera_keys:
+                    prefix = f"videos/{key}/"
+                    try:
+                        rel_v = video_template.format(
+                            video_key=key,
+                            episode_index=idx,
+                            episode_chunk=idx // chunks_size,
+                            chunk_index=episode.get(prefix + "chunk_index"),
+                            file_index=episode.get(prefix + "file_index"),
+                        )
+                        candidate_video_paths.append(inside(self.dataset_path, rel_v))
+                    except (KeyError, ValueError, TypeError):
+                        continue
+        local_cache.preprobe_videos(candidate_video_paths)
+
+        known_episodes = set(all_episodes)
         resolved_state_unit: str | None = None
         resolved_action_unit: str | None = None
         for episode_ref in self.episode_paths:
@@ -537,57 +983,61 @@ class MultiCameraACTDataset(Dataset):
             resolved_state_unit = ep_state_unit
             resolved_action_unit = ep_action_unit
 
-            findings = []
-            rows = read_rows(
+            ep_shard = local_cache.get_parquet_episode(
                 self.dataset_path,
                 info,
                 episode,
-                lambda check, status, findings=findings, **kw: findings.append(status),
-                set(all_episodes),
+                state_dim=self.config.state_dim,
+                action_dim=self.config.action_dim,
+                known_episode_indices=known_episodes,
             )
-            if rows is None or any(status != "PASS" for status in findings):
-                raise ValueError(f"Native data inspection failed for episode {index}")
-            if len(rows) != episode["length"] or any(
-                r.get("episode_index") != index for r in rows
-            ):
+            ep_frame_idx = ep_shard["frame_index"]
+            if len(ep_frame_idx) != episode["length"]:
                 raise ValueError(
                     f"Native row count or episode_index mismatch for episode {index}"
                 )
-            if [r["frame_index"] for r in rows] != list(range(episode["length"])):
+            if not np.array_equal(
+                ep_frame_idx, np.arange(episode["length"], dtype=ep_frame_idx.dtype)
+            ):
                 raise ValueError(
                     "Native frame order/range differs from episode metadata"
                 )
-            if rows and "timestamp" in rows[0]:
-                timestamps = [r.get("timestamp") for r in rows]
-                if any(
-                    isinstance(ts, bool)
-                    or not isinstance(ts, (int, float))
-                    or not math.isfinite(ts)
-                    for ts in timestamps
+            if "dataset_from_index" in episode and "dataset_to_index" in episode:
+                ep_global_idx = ep_shard.get("index")
+                if ep_global_idx is None or not np.array_equal(
+                    ep_global_idx,
+                    np.arange(
+                        episode["dataset_from_index"],
+                        episode["dataset_to_index"],
+                        dtype=ep_global_idx.dtype,
+                    ),
                 ):
+                    raise ValueError(
+                        f"Native data inspection failed for episode {index}"
+                    )
+            ep_ts = ep_shard.get("timestamp")
+            if ep_ts is not None:
+                if not np.isfinite(ep_ts).all():
                     raise ValueError(
                         f"Invalid non-finite per-episode timestamp in episode {index}"
                     )
-                if any(
-                    timestamps[i] >= timestamps[i + 1]
-                    for i in range(len(timestamps) - 1)
-                ):
+                if len(ep_ts) > 1 and not np.all(ep_ts[1:] > ep_ts[:-1]):
                     raise ValueError(
                         f"Non-monotonic per-episode timestamps in episode {index}"
                     )
-            states = np.asarray(
-                [r["observation.state"] for r in rows], dtype=np.float32
-            )
-            actions = np.asarray([r["action"] for r in rows], dtype=np.float32)
+            states = ep_shard["states"]
+            actions = ep_shard["actions"]
             if (
-                states.shape != (len(rows), self.config.state_dim)
-                or actions.shape != (len(rows), self.config.action_dim)
+                states.shape != (episode["length"], self.config.state_dim)
+                or actions.shape != (episode["length"], self.config.action_dim)
                 or not np.isfinite(states).all()
                 or not np.isfinite(actions).all()
             ):
                 raise ValueError("Invalid state/action vectors")
             videos = {
-                key: _video_binding(self.dataset_path, info, episode, key)
+                key: _video_binding(
+                    self.dataset_path, info, episode, key, index_cache=local_cache
+                )
                 for key in self.camera_keys
             }
             self._episode_video_maps[index] = videos
@@ -601,7 +1051,7 @@ class MultiCameraACTDataset(Dataset):
             state_hist = build_state_history_sequence(
                 states, self.config.state_history_steps
             )
-            for t in range(len(rows)):
+            for t in range(episode["length"]):
                 self.samples.append(
                     {
                         "episode_index": index,
@@ -612,6 +1062,8 @@ class MultiCameraACTDataset(Dataset):
                         "video_map": videos,
                     }
                 )
+        if shared_cache is None:
+            local_cache.clear()
         self.state_unit = resolved_state_unit or ""
         self.action_unit = resolved_action_unit or ""
         self.metadata = {
@@ -631,15 +1083,22 @@ class MultiCameraACTDataset(Dataset):
         positions: list[int],
     ) -> np.ndarray:
         target_h, target_w = self.preprocessor.image_size
-        decoded_frames = [
-            extract_video_frame(path, pos).transpose(2, 0, 1) for pos in positions
-        ]
-        raw_batch = torch.from_numpy(np.stack(decoded_frames, axis=0)).contiguous()
-        if raw_batch.shape[-2:] != (target_h, target_w):
-            resized_batch = self.preprocessor.resize_transform(raw_batch)
-        else:
-            resized_batch = raw_batch
-        return np.ascontiguousarray(resized_batch.numpy(), dtype=np.uint8)
+        num_frames = len(positions)
+        out = np.empty((num_frames, 3, target_h, target_w), dtype=np.uint8)
+        chunk = 32
+        for start in range(0, num_frames, chunk):
+            end = min(start + chunk, num_frames)
+            decoded_frames = [
+                extract_video_frame(path, pos).transpose(2, 0, 1)
+                for pos in positions[start:end]
+            ]
+            raw_batch = torch.from_numpy(np.stack(decoded_frames, axis=0)).contiguous()
+            if raw_batch.shape[-2:] != (target_h, target_w):
+                resized_batch = self.preprocessor.resize_transform(raw_batch)
+            else:
+                resized_batch = raw_batch
+            out[start:end] = resized_batch.numpy()
+        return out
 
     def _get_or_load_episode_frames(
         self,
@@ -827,7 +1286,7 @@ class EpisodeWindowSampler(torch.utils.data.Sampler[int]):
     def __init__(
         self,
         dataset: MultiCameraACTDataset,
-        window_size: int = 4,
+        window_size: int = 3,
         seed: int = 42,
         prefetch_next_window: bool = False,
     ) -> None:
@@ -898,17 +1357,28 @@ class EpisodeWindowSampler(torch.utils.data.Sampler[int]):
 
         def _iter_indices() -> Iterator[int]:
             seen = 0
+            prefetch_triggered: set[int] = set()
             for w_idx, (_, window_indices) in enumerate(windows):
                 if seen + len(window_indices) <= skip:
                     seen += len(window_indices)
                     continue
-                if self.prefetch_next_window and w_idx + 1 < len(windows):
-                    self._dataset.prefetch_episodes(windows[w_idx + 1][0])
+                window_yielded = 0
                 for idx in window_indices:
                     if seen < skip:
                         seen += 1
                         continue
                     seen += 1
+                    window_yielded += 1
+                    if (
+                        self.prefetch_next_window
+                        and w_idx + 1 < len(windows)
+                        and w_idx not in prefetch_triggered
+                        and (
+                            w_idx > 0 or window_yielded >= min(32, len(window_indices))
+                        )
+                    ):
+                        prefetch_triggered.add(w_idx)
+                        self._dataset.prefetch_episodes(windows[w_idx + 1][0])
                     yield idx
 
         return _iter_indices()

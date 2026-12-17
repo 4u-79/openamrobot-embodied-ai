@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import gc
 import hashlib
 import json
 import logging
 import math
 import os
 import sys
+import time
 from collections.abc import Sequence
 from contextlib import nullcontext, suppress
 from pathlib import Path
@@ -21,6 +24,7 @@ from torch.utils.data import DataLoader
 from ..dataset_qa.strict_io import load_data
 from .config import ACTConfig, load_config
 from .dataset import (
+    DatasetIndexCache,
     EpisodeWindowSampler,
     MultiCameraACTDataset,
     SeededEpochSampler,
@@ -292,6 +296,120 @@ def _validate_resume_compatibility(
         )
 
 
+def _memory_status_str() -> str:
+    """Return a concise summary of process RSS and host physical RAM."""
+    rss_gb: float | None = None
+    avail_gb: float | None = None
+    total_gb: float | None = None
+
+    if os.name == "nt":
+        try:
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            class _ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_uint32),
+                    ("PageFaultCount", ctypes.c_uint32),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            mem = _MemoryStatusEx()
+            mem.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+                avail_gb = mem.ullAvailPhys / (1024**3)
+                total_gb = mem.ullTotalPhys / (1024**3)
+
+            pmc = _ProcessMemoryCounters()
+            pmc.cb = ctypes.sizeof(_ProcessMemoryCounters)
+            kernel32 = ctypes.windll.kernel32
+            get_proc = kernel32.GetCurrentProcess
+            get_proc.restype = ctypes.c_void_p
+            k32_pmi = kernel32.K32GetProcessMemoryInfo
+            k32_pmi.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(_ProcessMemoryCounters),
+                ctypes.c_uint32,
+            ]
+            k32_pmi.restype = ctypes.c_int
+            if k32_pmi(get_proc(), ctypes.byref(pmc), pmc.cb):
+                rss_gb = pmc.WorkingSetSize / (1024**3)
+        except OSError:
+            pass
+    else:
+        try:
+            for line in (
+                Path("/proc/self/status").read_text(encoding="utf-8").splitlines()
+            ):
+                if line.startswith("VmRSS:"):
+                    rss_gb = float(line.split()[1]) / (1024**2)
+                    break
+            meminfo = {}
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    meminfo[parts[0].rstrip(":")] = float(parts[1]) / (1024**2)
+            avail_gb = meminfo.get("MemAvailable")
+            total_gb = meminfo.get("MemTotal")
+        except OSError:
+            pass
+
+    parts_out: list[str] = []
+    if rss_gb is not None:
+        parts_out.append(f"rss={rss_gb:.2f}GB")
+    if avail_gb is not None and total_gb is not None:
+        parts_out.append(f"host_free={avail_gb:.2f}/{total_gb:.2f}GB")
+    return ", ".join(parts_out) if parts_out else "ram=unknown"
+
+
+def _cuda_memory_status_str(device: torch.device) -> str:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return "vram=cpu"
+    free_b, total_b = torch.cuda.mem_get_info(device)
+    return f"vram_free={free_b / (1024**3):.2f}/{total_b / (1024**3):.2f}GB"
+
+
+def _cuda_allocation_precheck(device: torch.device) -> None:
+    """Verify CUDA tensor allocation early so WDDM/VRAM issues fail in seconds."""
+    if device.type != "cuda":
+        return
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA device requested but torch.cuda.is_available() is False"
+        )
+    free_b, total_b = torch.cuda.mem_get_info(device)
+    probe = torch.zeros((1024, 1024), dtype=torch.float32, device=device)
+    probe.add_(1.0)
+    torch.cuda.synchronize(device)
+    del probe
+    torch.cuda.empty_cache()
+    LOG.info(
+        "CUDA allocation pre-check OK on %s (free=%.2f/%.2f GB, %s)",
+        torch.cuda.get_device_name(device),
+        free_b / (1024**3),
+        total_b / (1024**3),
+        _memory_status_str(),
+    )
+
+
 def _train_snapshot(
     dataset_path,
     config,
@@ -309,6 +427,11 @@ def _train_snapshot(
     checkpoint_every_steps=2500,
     resume_path=None,
 ):
+    device = torch.device(
+        config.device if torch.cuda.is_available() or config.device == "cpu" else "cpu"
+    )
+    _cuda_allocation_precheck(device)
+
     # 1. Mandatory Pre-Flight Gate Verification (Fail-Closed)
     LOG.info("Executing mandatory C10 pre-flight gate...")
     gate_status = verify_training_gate(
@@ -320,10 +443,15 @@ def _train_snapshot(
         workers=qa_workers,
         qa_batch_size=qa_batch_size,
     )
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     LOG.info(
-        "Canonical C10 status=%s; synthetic_test=%s",
+        "Canonical C10 status=%s; synthetic_test=%s (%s, %s)",
         gate_status.quality_status,
         gate_status.is_synthetic_override,
+        _memory_status_str(),
+        _cuda_memory_status_str(device),
     )
     source_before = execution_provenance()
 
@@ -366,9 +494,6 @@ def _train_snapshot(
 
     output_dir.mkdir(parents=True, exist_ok=resume_path is not None)
     _cleanup_tmp_files(output_dir)
-    device = torch.device(
-        config.device if torch.cuda.is_available() or config.device == "cpu" else "cpu"
-    )
     use_bf16 = config.mixed_precision == "bf16" and device.type == "cuda"
     if use_bf16:
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -381,6 +506,8 @@ def _train_snapshot(
     torch.manual_seed(config.seed)
 
     # 3. Build Datasets (fit normalization stats strictly on training split)
+    index_cache = DatasetIndexCache()
+    t_ds = time.perf_counter()
     train_dataset = MultiCameraACTDataset(
         dataset_path=dataset_path,
         episode_paths=train_eps,
@@ -389,7 +516,16 @@ def _train_snapshot(
         normalize_images=config.image_imagenet_norm,
         is_train=True,
         aug_seed=config.seed,
+        index_cache=index_cache,
     )
+    LOG.info(
+        "Initialized train_dataset (%d episodes, %d samples) in %.2fs (%s)",
+        len(train_eps),
+        len(train_dataset),
+        time.perf_counter() - t_ds,
+        _memory_status_str(),
+    )
+    t_val_ds = time.perf_counter()
     val_dataset = MultiCameraACTDataset(
         dataset_path=dataset_path,
         episode_paths=val_eps,
@@ -397,6 +533,14 @@ def _train_snapshot(
         load_images=True,
         normalize_images=config.image_imagenet_norm,
         is_train=False,
+        index_cache=index_cache,
+    )
+    LOG.info(
+        "Initialized val_dataset (%d episodes, %d samples) in %.2fs (%s)",
+        len(val_eps),
+        len(val_dataset),
+        time.perf_counter() - t_val_ds,
+        _memory_status_str(),
     )
     try:
         if (
@@ -406,11 +550,27 @@ def _train_snapshot(
             raise TrainingBlockedError(
                 "Training and validation splits declare conflicting physical units"
             )
+        t_norm = time.perf_counter()
         norm_stats_raw = compute_channel_normalization_stats(
             train_dataset,
             eps=config.norm_eps,
             action_mode=config.action_mode,
             chunk_size=config.chunk_size,
+        )
+        LOG.info(
+            "Computed train normalization stats (%d frames) in %.2fs (%s)",
+            int(norm_stats_raw["num_frames"]),
+            time.perf_counter() - t_norm,
+            _memory_status_str(),
+        )
+        index_cache.clear()
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        LOG.info(
+            "Dataset setup cleanup complete before model load (%s, %s)",
+            _memory_status_str(),
+            _cuda_memory_status_str(device),
         )
         norm_stats_serializable = {
             "state_mean": [float(x) for x in norm_stats_raw["state_mean"].tolist()],

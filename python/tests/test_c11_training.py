@@ -4,6 +4,7 @@
 import itertools
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
@@ -1138,3 +1139,95 @@ def test_mixed_precision_bf16_validation_and_c9_actor_compatibility(
     action = actor.act(dummy_obs)
     assert action.shape == (16,)
     assert np.isfinite(action).all()
+
+
+def test_dataset_index_cache_dedups_reads_and_packet_pts_fallback(
+    synthetic_inputs, tiny_config, monkeypatch
+):
+    import pyarrow.parquet as pq
+    from oa_embodied_ai.training import dataset as oa_dataset
+    from oa_embodied_ai.training.cli import _cuda_allocation_precheck
+    from oa_embodied_ai.training.dataset import (
+        DatasetIndexCache,
+        EpisodeWindowSampler,
+        release_capture_cache,
+    )
+
+    root, _, _ = synthetic_inputs
+    ep_files = find_episode_parquet_files(root)
+    assert len(ep_files) >= 2
+
+    saved_probe_cache = dict(oa_dataset._PROBE_CACHE)
+    oa_dataset._PROBE_CACHE.clear()
+    pq_calls = {"count": 0}
+    ffprobe_modes: list[str] = []
+    orig_read_table = pq.read_table
+    orig_run = oa_dataset.subprocess.run
+
+    def tracked_read_table(path_arg, *args, **kwargs):
+        if "data" in Path(path_arg).parts:
+            pq_calls["count"] += 1
+        return orig_read_table(path_arg, *args, **kwargs)
+
+    def tracked_run(cmd, *args, **kwargs):
+        if "-show_packets" in cmd:
+            ffprobe_modes.append("packets")
+        elif "-show_frames" in cmd:
+            ffprobe_modes.append("frames")
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(pq, "read_table", tracked_read_table)
+    monkeypatch.setattr(oa_dataset.subprocess, "run", tracked_run)
+    try:
+        index_cache = DatasetIndexCache()
+        ds_train = MultiCameraACTDataset(
+            root, ep_files[:1], tiny_config, index_cache=index_cache
+        )
+        ds_val = MultiCameraACTDataset(
+            root, ep_files[1:], tiny_config, index_cache=index_cache
+        )
+        assert len(ds_val) > 0
+        assert ds_train.max_cached_episodes == 6
+        assert EpisodeWindowSampler(ds_train).window_size == 3
+        assert pq_calls["count"] == 1
+        assert len(ffprobe_modes) == len(tiny_config.camera_keys)
+        assert all(mode == "packets" for mode in ffprobe_modes)
+
+        index_cache.clear()
+        assert len(index_cache._parquet_shards) == 0
+        assert len(index_cache._video_probes) == 0
+        assert len(index_cache._sidecars) == 0
+
+        # Non-monotonic packet PTS must automatically fall back to -show_frames.
+        oa_dataset._PROBE_CACHE.clear()
+        ffprobe_modes.clear()
+
+        def non_monotonic_packet_run(cmd, *args, **kwargs):
+            if "-show_packets" in cmd:
+                ffprobe_modes.append("packets")
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        {
+                            "streams": [{"time_base": "1/30"}],
+                            "packets": [{"pts": 2}, {"pts": 1}],
+                        }
+                    ),
+                    stderr="",
+                )
+            ffprobe_modes.append("frames")
+            return orig_run(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(oa_dataset.subprocess, "run", non_monotonic_packet_run)
+        probe_res = oa_dataset._probe_video(next((root / "videos").rglob("*.mp4")))
+        assert ffprobe_modes == ["packets", "frames"]
+        assert probe_res["frame_count"] > 0
+
+        _cuda_allocation_precheck(torch.device("cpu"))
+        if torch.cuda.is_available():
+            _cuda_allocation_precheck(torch.device("cuda"))
+    finally:
+        oa_dataset._PROBE_CACHE.clear()
+        oa_dataset._PROBE_CACHE.update(saved_probe_cache)
+        release_capture_cache()
