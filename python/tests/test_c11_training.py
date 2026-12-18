@@ -1392,3 +1392,37 @@ def test_c9_actor_weights_source_for_best_and_retained_step_checkpoints(tmp_path
     actor_step_ema = make_c11_act_actor(step_ema, query_stride=4)
     assert actor_step_ema.settings["weights_source"] == "ema"
     assert actor_step_ema.settings["checkpoint_sha256"] == file_sha256(step_ema)
+
+
+def test_model_card_records_adopted_evaluation_inference(tmp_path):
+    from oa_embodied_ai.training.evidence import build_model_card, write_model_card
+
+    card = build_model_card(
+        checkpoint_sha256="a" * 64,
+        config={
+            "profile": "lerobot-v0.6.1-bi-openarm-position",
+            "schema_revision": "c9-contract-v1",
+            "control_hz": 30.0,
+            "action_mode": "absolute",
+            "action_head": "cvae_transformer",
+        },
+        gate_evidence={"input_manifest": {}, "input_manifest_sha256": "b" * 64},
+        provenance={"git_commit": "test-commit"},
+        train_episodes=[0, 1],
+        val_episodes=[2],
+    )
+    eval_inf = card["evaluation_inference"]
+    assert eval_inf["query_stride"] == 1
+    assert eval_inf["temporal_agg"] is True
+    assert eval_inf["temporal_agg_k"] == pytest.approx(0.01)
+    assert "56 ms" in eval_inf["step_time_limit_note"]
+    assert "33 ms" in eval_inf["step_time_limit_note"]
+
+    json_path, md_path = write_model_card(tmp_path, card)
+    loaded = json.loads(json_path.read_text(encoding="utf-8"))
+    assert loaded["evaluation_inference"] == eval_inf
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "## Evaluation Inference" in md_text
+    assert "`1`" in md_text
+    assert "`true` (`temporal_agg_k=0.01`)" in md_text
+    assert "56 ms median / 60 ms p95" in md_text

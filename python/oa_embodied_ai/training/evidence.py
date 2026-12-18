@@ -157,6 +157,19 @@ def extract_excused_not_verified_checks(
     return [deduped[k] for k in sorted(deduped)]
 
 
+DEFAULT_EVALUATION_INFERENCE: dict[str, Any] = {
+    "query_stride": 1,
+    "temporal_agg": True,
+    "temporal_agg_k": 0.01,
+    "step_time_limit_note": (
+        "Temporal ensembling runs the model at every step (56 ms median / 60 ms p95 "
+        "per step on reference Mac CPU vs. 33 ms budget at 30 Hz); simulation waits "
+        "for the policy, and step time must be measured on the target robot computer "
+        "before any physical deployment."
+    ),
+}
+
+
 def build_model_card(
     *,
     checkpoint_sha256: str,
@@ -176,6 +189,7 @@ def build_model_card(
     c10_policy_id: str | None = None,
     c10_policy_sha256: str | None = None,
     c10_policy_evidence: str | None = None,
+    evaluation_inference: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble an auditable C11 model card with explicit NOT_VERIFIED boundaries."""
     manifest = gate_evidence.get("input_manifest", {})
@@ -215,6 +229,11 @@ def build_model_card(
         "normalization": normalization_stats,
         "training_metrics": training_metrics,
         "offline_metrics": offline_metrics,
+        "evaluation_inference": (
+            dict(evaluation_inference)
+            if evaluation_inference is not None
+            else dict(DEFAULT_EVALUATION_INFERENCE)
+        ),
         "governance": {
             "acceptance_status": "NOT_VERIFIED_PHYSICAL",
             "production_acceptance": "NOT_VERIFIED",
@@ -272,6 +291,19 @@ def write_model_card(output_dir: Path, card: dict[str, Any]) -> tuple[Path, Path
         f"- **Train Episodes ({splits['num_train_episodes']}):** `{splits['train_episodes']}`",
         f"- **Val Episodes ({splits['num_val_episodes']}):** `{splits['val_episodes']}`",
         "",
+        *(
+            [
+                "## Evaluation Inference",
+                "",
+                f"- **Query Stride:** `{card['evaluation_inference']['query_stride']}`",
+                f"- **Temporal Ensembling (`temporal_agg`):** `{str(bool(card['evaluation_inference']['temporal_agg'])).lower()}` (`temporal_agg_k={card['evaluation_inference']['temporal_agg_k']}`)",
+                "- **Step-Time Limit:** "
+                + str(card["evaluation_inference"]["step_time_limit_note"]),
+                "",
+            ]
+            if card.get("evaluation_inference")
+            else []
+        ),
         "## Not Verified",
         "",
         *[f"- {item}" for item in gov["not_verified"]],
