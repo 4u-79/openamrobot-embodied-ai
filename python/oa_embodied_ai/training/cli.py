@@ -153,6 +153,7 @@ def train_act(
     qa_batch_size: int | None = 25,
     checkpoint_every_steps: int = 2500,
     resume_path: Path | None = None,
+    retain_checkpoint_every_steps: int | None = None,
 ) -> dict[str, Any]:
     """Execute ACT baseline training pipeline with mandatory pre-flight gate.
 
@@ -168,6 +169,14 @@ def train_act(
         or checkpoint_every_steps < 1
     ):
         raise ValueError("checkpoint_every_steps must be a positive integer")
+    if retain_checkpoint_every_steps is not None and (
+        isinstance(retain_checkpoint_every_steps, bool)
+        or not isinstance(retain_checkpoint_every_steps, int)
+        or retain_checkpoint_every_steps < 1
+    ):
+        raise ValueError(
+            "retain_checkpoint_every_steps must be a positive integer or None"
+        )
     if smoke_test:
         from dataclasses import replace
 
@@ -209,6 +218,7 @@ def train_act(
             qa_batch_size,
             checkpoint_every_steps,
             resolved_resume,
+            retain_checkpoint_every_steps=retain_checkpoint_every_steps,
         )
     write_report(output_dir / "c11_training_summary.json", summary)
     return summary
@@ -426,6 +436,7 @@ def _train_snapshot(
     qa_batch_size=25,
     checkpoint_every_steps=2500,
     resume_path=None,
+    retain_checkpoint_every_steps=None,
 ):
     device = torch.device(
         config.device if torch.cuda.is_available() or config.device == "cpu" else "cpu"
@@ -775,6 +786,43 @@ def _train_snapshot(
             }
             return _atomic_torch_save(payload, resume_ckpt_path)
 
+        step_ckpt_dir = output_dir / "step_checkpoints"
+        retained_step_checkpoints: list[dict[str, Any]] = []
+
+        def _save_retained_step_checkpoint(
+            *,
+            ckpt_epoch: int,
+            ckpt_step_in_epoch: int,
+        ) -> dict[str, Any]:
+            step_ckpt_dir.mkdir(parents=True, exist_ok=True)
+            step_ckpt_path = step_ckpt_dir / f"act_policy_step_{global_step:06d}.pt"
+            use_ema_weights = ema is not None and config.use_ema_for_best
+            state_dict = (
+                {k: v.detach().cpu() for k, v in ema.state_dict().items()}
+                if use_ema_weights
+                else {k: v.detach().cpu() for k, v in policy.state_dict().items()}
+            )
+            step_payload: dict[str, Any] = {
+                "model_state_dict": state_dict,
+                "epoch": int(ckpt_epoch + 1),
+                "step_in_epoch": int(ckpt_step_in_epoch),
+                "global_step": int(global_step),
+                **_make_ckpt_meta(source_before),
+            }
+            if use_ema_weights:
+                step_payload["ema_decay"] = float(config.ema_decay)
+            step_sha256 = _atomic_torch_save(step_payload, step_ckpt_path)
+            entry = {
+                "global_step": int(global_step),
+                "epoch": int(ckpt_epoch + 1),
+                "step_in_epoch": int(ckpt_step_in_epoch),
+                "path": str(step_ckpt_path),
+                "sha256": step_sha256,
+                "weights_source": "ema" if use_ema_weights else "model",
+            }
+            retained_step_checkpoints.append(entry)
+            return entry
+
         for epoch in range(start_epoch, epochs):
             policy.train()
             train_sampler.set_epoch(epoch)
@@ -895,6 +943,22 @@ def _train_snapshot(
                         steps,
                     )
 
+                if (
+                    retain_checkpoint_every_steps is not None
+                    and global_step % retain_checkpoint_every_steps == 0
+                ):
+                    retained_entry = _save_retained_step_checkpoint(
+                        ckpt_epoch=epoch,
+                        ckpt_step_in_epoch=steps,
+                    )
+                    LOG.info(
+                        "Saved retained step checkpoint %s at global_step=%d (weights_source=%s, SHA-256: %s)",
+                        retained_entry["path"],
+                        global_step,
+                        retained_entry["weights_source"],
+                        retained_entry["sha256"],
+                    )
+
                 if smoke_test and steps >= 2:
                     break
 
@@ -984,16 +1048,18 @@ def _train_snapshot(
                     best_epoch = epoch + 1
                     improved_best = True
                     best_ckpt_path = best_ckpt_path_target
-                    best_ckpt_sha256 = _atomic_torch_save(
-                        {
-                            "model_state_dict": {
-                                k: v.detach().cpu()
-                                for k, v in policy.state_dict().items()
-                            },
-                            "best_epoch": best_epoch,
-                            "best_val_l1": best_val_l1,
-                            **_make_ckpt_meta(source_before),
+                    best_payload: dict[str, Any] = {
+                        "model_state_dict": {
+                            k: v.detach().cpu() for k, v in policy.state_dict().items()
                         },
+                        "best_epoch": best_epoch,
+                        "best_val_l1": best_val_l1,
+                        **_make_ckpt_meta(source_before),
+                    }
+                    if ema is not None and config.use_ema_for_best:
+                        best_payload["ema_decay"] = float(config.ema_decay)
+                    best_ckpt_sha256 = _atomic_torch_save(
+                        best_payload,
                         best_ckpt_path_target,
                     )
 
@@ -1190,6 +1256,7 @@ def _train_snapshot(
                 str(resume_ckpt_path) if resume_ckpt_path.is_file() else None
             ),
             "resume_checkpoint_sha256": resume_ckpt_sha256,
+            "retained_step_checkpoints": retained_step_checkpoints,
             "epoch_metrics_path": (
                 str(epoch_metrics_path) if epoch_metrics_path.is_file() else None
             ),
@@ -1307,6 +1374,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Save rolling resume checkpoint every N optimizer steps (default: 2500)",
     )
     parser.add_argument(
+        "--retain-checkpoint-every-steps",
+        type=int,
+        default=None,
+        help="Retain an inference-ready step checkpoint copy every N optimizer steps (default: disabled)",
+    )
+    parser.add_argument(
         "--resume",
         type=Path,
         default=None,
@@ -1320,6 +1393,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--qa-batch-size must be a positive integer")
     if args.checkpoint_every_steps < 1:
         parser.error("--checkpoint-every-steps must be a positive integer")
+    if (
+        args.retain_checkpoint_every_steps is not None
+        and args.retain_checkpoint_every_steps < 1
+    ):
+        parser.error("--retain-checkpoint-every-steps must be a positive integer")
 
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -1363,6 +1441,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             qa_batch_size=args.qa_batch_size,
             checkpoint_every_steps=args.checkpoint_every_steps,
             resume_path=args.resume,
+            retain_checkpoint_every_steps=args.retain_checkpoint_every_steps,
         )
         return 0
     except TrainingBlockedError as exc:

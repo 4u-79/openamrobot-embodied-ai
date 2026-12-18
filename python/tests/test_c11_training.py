@@ -1231,3 +1231,164 @@ def test_dataset_index_cache_dedups_reads_and_packet_pts_fallback(
         oa_dataset._PROBE_CACHE.clear()
         oa_dataset._PROBE_CACHE.update(saved_probe_cache)
         release_capture_cache()
+
+
+def test_best_checkpoint_ema_label_and_retained_step_checkpoints(
+    synthetic_inputs, tiny_config, tmp_path
+):
+    from dataclasses import replace
+
+    from oa_embodied_ai.training.cli import main as train_main
+
+    root, policy, manifest = synthetic_inputs
+    cfg_ema = replace(
+        tiny_config,
+        epochs=2,
+        batch_size=1,
+        ema_decay=0.9,
+        use_ema_for_best=True,
+        save_best_checkpoint=True,
+    )
+
+    out_ema = tmp_path / "ema_retained"
+    summary_ema = train_act(
+        root,
+        cfg_ema,
+        output_dir=out_ema,
+        smoke_test=False,
+        allow_synthetic_eval=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+        checkpoint_every_steps=2,
+        retain_checkpoint_every_steps=2,
+    )
+    assert summary_ema["status"] == "COMPLETED"
+
+    best_ema_payload = torch.load(
+        out_ema / "act_policy_best.pt", map_location="cpu", weights_only=True
+    )
+    assert best_ema_payload["ema_decay"] == pytest.approx(0.9)
+
+    retained = summary_ema["retained_step_checkpoints"]
+    assert len(retained) >= 2
+    assert [e["global_step"] for e in retained] == sorted(
+        e["global_step"] for e in retained
+    )
+    assert len({e["global_step"] for e in retained}) == len(retained)
+    for entry in retained:
+        step_path = Path(entry["path"])
+        assert step_path.is_file()
+        assert step_path.parent == out_ema / "step_checkpoints"
+        assert step_path.name == f"act_policy_step_{entry['global_step']:06d}.pt"
+        sha_path = step_path.with_name(step_path.name + ".sha256")
+        assert sha_path.is_file()
+        actual_sha = file_sha256(step_path)
+        assert entry["sha256"] == actual_sha
+        assert sha_path.read_text(encoding="utf-8").strip() == actual_sha
+        assert entry["weights_source"] == "ema"
+        payload = torch.load(step_path, map_location="cpu", weights_only=True)
+        assert payload["global_step"] == entry["global_step"]
+        assert payload["ema_decay"] == pytest.approx(0.9)
+        assert "model_state_dict" in payload
+        assert "optimizer_state_dict" not in payload
+
+    # When use_ema_for_best=False, neither act_policy_best.pt nor step snapshots
+    # may claim ema_decay.
+    cfg_raw = replace(cfg_ema, use_ema_for_best=False)
+    out_raw = tmp_path / "raw_retained"
+    summary_raw = train_act(
+        root,
+        cfg_raw,
+        output_dir=out_raw,
+        smoke_test=False,
+        allow_synthetic_eval=True,
+        input_manifest_path=manifest,
+        policy_path=policy,
+        checkpoint_every_steps=2,
+        retain_checkpoint_every_steps=2,
+    )
+    best_raw_payload = torch.load(
+        out_raw / "act_policy_best.pt", map_location="cpu", weights_only=True
+    )
+    assert "ema_decay" not in best_raw_payload
+    assert len(summary_raw["retained_step_checkpoints"]) >= 2
+    for entry in summary_raw["retained_step_checkpoints"]:
+        assert entry["weights_source"] == "model"
+        payload = torch.load(entry["path"], map_location="cpu", weights_only=True)
+        assert "ema_decay" not in payload
+
+    # Invalid retain_checkpoint_every_steps values must fail closed.
+    for bad_val in (0, -5, True):
+        with pytest.raises(ValueError, match="retain_checkpoint_every_steps"):
+            train_act(
+                root,
+                cfg_ema,
+                output_dir=tmp_path / f"bad_{bad_val}",
+                smoke_test=True,
+                allow_synthetic_eval=True,
+                input_manifest_path=manifest,
+                policy_path=policy,
+                retain_checkpoint_every_steps=bad_val,
+            )
+
+    with pytest.raises(SystemExit) as exc_info:
+        train_main(
+            [
+                "--dataset-path",
+                str(root),
+                "--input-manifest",
+                str(manifest),
+                "--policy",
+                str(policy),
+                "--retain-checkpoint-every-steps",
+                "0",
+            ]
+        )
+    assert exc_info.value.code == 2
+
+
+def test_c9_actor_weights_source_for_best_and_retained_step_checkpoints(tmp_path):
+    from dataclasses import asdict
+
+    from oa_embodied_ai.training.c9_actor import make_c11_act_actor
+    from oa_embodied_ai.training.config import get_profile_config
+    from oa_embodied_ai.training.model import ACTPolicy
+
+    cfg = get_profile_config("lerobot-v0.6.1-bi-openarm-position")
+    cfg.hidden_dim = 32
+    cfg.num_encoder_layers = 1
+    cfg.num_decoder_layers = 1
+    cfg.num_heads = 2
+    cfg.dim_feedforward = 64
+    cfg.latent_dim = 8
+    cfg.chunk_size = 4
+    cfg.pretrained_backbone = False
+    cfg.device = "cpu"
+    cfg.validate()
+
+    policy = ACTPolicy(cfg)
+    base_payload = {
+        "model_state_dict": {
+            k: v.detach().cpu() for k, v in policy.state_dict().items()
+        },
+        "config": asdict(cfg),
+        "state_unit": "degree",
+        "action_unit": "degree",
+    }
+
+    best_ema = tmp_path / "act_policy_best.pt"
+    torch.save({**base_payload, "best_epoch": 3, "ema_decay": 0.999}, best_ema)
+    actor_best_ema = make_c11_act_actor(best_ema, query_stride=4)
+    assert actor_best_ema.settings["weights_source"] == "ema"
+    assert actor_best_ema.settings["checkpoint_sha256"] == file_sha256(best_ema)
+
+    best_raw = tmp_path / "act_policy_best_raw.pt"
+    torch.save({**base_payload, "best_epoch": 3}, best_raw)
+    actor_best_raw = make_c11_act_actor(best_raw, query_stride=4)
+    assert actor_best_raw.settings["weights_source"] == "model"
+
+    step_ema = tmp_path / "act_policy_step_002500.pt"
+    torch.save({**base_payload, "global_step": 2500, "ema_decay": 0.999}, step_ema)
+    actor_step_ema = make_c11_act_actor(step_ema, query_stride=4)
+    assert actor_step_ema.settings["weights_source"] == "ema"
+    assert actor_step_ema.settings["checkpoint_sha256"] == file_sha256(step_ema)
